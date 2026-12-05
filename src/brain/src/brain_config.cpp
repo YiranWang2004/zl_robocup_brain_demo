@@ -671,12 +671,16 @@ void BrainConfig::calcMapMarkings() {
     }
 }
 
-void BrainConfig::handle()
+void BrainConfig::handle(const FieldDimensions *field_override)
 {
 
 
     // fieldType [adult_size, kid_size]
-    if (get_field_type() == "adult_size")
+    if (field_override)
+    {
+        fieldDimensions = *field_override;
+    }
+    else if (get_field_type() == "adult_size")
     {
         fieldDimensions = FD_ADULTSIZE;
     }

@@ -1,0 +1,119 @@
+#include "sim/sexpr.h"
+#include "sim/z01_bridge.h"
+#include <cassert>
+#include <cmath>
+#include <limits>
+
+// Exercise the transport boundary without running the Brain behavior tree or physics.
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    rclcpp::init(argc, argv);
+    int64_t ns = 946684800000000000LL;
+    rclcpp::set_sim_time_hook([&]() { return rclcpp::Time(ns); });
+    auto brain = std::make_shared<Brain>();
+    brain->config = std::make_shared<BrainConfig>(brain.get());
+    brain->data = std::make_shared<BrainData>();
+    auto observer = std::make_shared<rclcpp::Node>("bridge_test");
+    std::vector<std::string> order;
+    nav_msgs::msg::Odometry odom;
+    geometry_msgs::msg::Pose2D truth;
+    auto os = observer->create_subscription<nav_msgs::msg::Odometry>("/robot/odometry/odom", 10,
+                                                                     [&](const nav_msgs::msg::Odometry &m) {
+                                                                         odom = m;
+                                                                         order.push_back("odom");
+                                                                     });
+    auto ts = observer->create_subscription<geometry_msgs::msg::Pose2D>(
+        "/soccer/ground_truth_pose", 10, [&](const geometry_msgs::msg::Pose2D &m) {
+            truth = m;
+            order.push_back("truth");
+        });
+    rclcpp::executors::SingleThreadedExecutor exec;
+    exec.add_node(observer);
+    sim::Z01Motion reference(argv[2], argv[1]);
+    sim::Perceptions p;
+    p.has_time = p.has_quat = p.has_gyro = p.has_pos = true;
+    p.torso_pos = {std::numeric_limits<double>::quiet_NaN(), 1e99, -1e99};
+    p.torso_quat = {std::sqrt(.5), 0, 0, std::sqrt(.5)};
+    for (size_t i = 0; i < 29; ++i) {
+        p.joint_names.push_back("q_" + sim::z01_joints[i]);
+        p.joint_ax.push_back(reference.reference()[i].q * 180 / M_PI);
+        p.joint_vx.push_back(0);
+    }
+    sim::ClientConfig cfg;
+    cfg.models = argv[1];
+    cfg.assets = argv[2];
+    cfg.localization = "measured";
+    {
+        auto bridge = std::make_shared<sim::Z01Bridge>(brain, cfg);
+        exec.add_node(bridge);
+        auto intents = observer->create_publisher<robot_interfaces::msg::RobotIntent>("/robot/input/intent", 10);
+        bridge->test_command({0, 0, 0});
+        bridge->receive(p, false);
+        exec.spin_some();
+        assert(order.empty());
+        // Away team is beamed through 180 degrees before the odom origin is captured.
+        p.torso_quat = {std::sqrt(.5), 0, 0, -std::sqrt(.5)};
+        p.time = .02;
+        ns += 20000000;
+        bridge->receive(p);
+        exec.spin_some();
+        assert(order.size() == 1 && order.back() == "odom");
+        assert(std::abs(odom.pose.pose.orientation.z) < 1e-12);
+        assert(odom.pose.pose.position.x == 0 && odom.pose.pose.position.y == 0);
+        for (int i = 0; i < 55; ++i) {
+            p.time += .02;
+            ns += 20000000;
+            bridge->receive(p);
+            exec.spin_some();
+        }
+        assert(bridge->odometry_status() == "OK");
+        assert(std::isfinite(odom.pose.pose.position.x));
+        assert(std::find(order.begin(), order.end(), "truth") == order.end());
+        // No timestep-specific PD adaptation is allowed in the motor command.
+        auto actions = sim::parse_sexpr(bridge->action());
+        assert(actions.size() == 30);
+        for (size_t i = 0; i < 29; ++i) {
+            assert(actions[i].tag() == sim::z01_joints[i]);
+            assert(std::abs(actions[i].num(3) - reference.reference()[i].kp) < 1e-7);
+            assert(std::abs(actions[i].num(4) - reference.reference()[i].kd) < 1e-7);
+        }
+        bridge->test_kick();
+        assert(bridge->active_model() == "t4_kicking");
+        assert(sim::parse_sexpr(bridge->action()).size() == 30);
+        p.torso_quat = {std::cos(.6), std::sin(.6), 0, 0};
+        p.time += .1;
+        ns += 100000000;
+        bridge->receive(p);
+        exec.spin_some();
+        p.time += .1;
+        ns += 100000000;
+        bridge->receive(p);
+        exec.spin_some();
+        assert(bridge->active_model() == "z01_pa_walk");
+        robot_interfaces::msg::RobotIntent walk;
+        walk.intent_type = "status";
+        walk.command = "walk";
+        intents->publish(walk);
+        exec.spin_some();
+        assert(bridge->active_model() == "z01_amp_recovery");
+        assert(sim::parse_sexpr(bridge->action()).size() == 30);
+    }
+    cfg.localization = "truth";
+    order.clear();
+    p.time = 0;
+    p.torso_quat = {1, 0, 0, 0};
+    p.torso_pos = {1, 2, .83};
+    {
+        auto bridge = std::make_shared<sim::Z01Bridge>(brain, cfg);
+        bridge->receive(p, false);
+        exec.spin_some();
+        assert(order.empty());
+        p.time = .02;
+        ns += 20000000;
+        bridge->receive(p);
+        exec.spin_some();
+        assert(order == std::vector<std::string>({"odom", "truth"}));
+        assert(truth.x == 1 && truth.y == 2 && truth.theta == 0);
+    }
+    rclcpp::shutdown();
+}

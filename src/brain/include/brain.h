@@ -96,7 +96,8 @@ public:
     // Initialize operations, only need to be called once in the main function. If the
     // initialization process does not meet expectations, an exception can be thrown to
     // terminate the program.
-    void init();
+    void init(const FieldDimensions *field_override = nullptr,
+              const std::vector<FieldMarker> &markers = {});
 
     // Called in the ROS2 loop
     void tick();
@@ -367,7 +368,7 @@ public:
 
 private:
     int last_game_phase_ = -1;
-    void loadConfig();
+    void loadConfig(const FieldDimensions *field_override);
 
     void updateBallMemory();
 

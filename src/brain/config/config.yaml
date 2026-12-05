@@ -136,15 +136,14 @@ brain_node:
       # 门心与门外法线在场系是常量，有机器人位姿即可算基座系门位姿；默认输出域100 的
       # /soccer/goal_*_robot，由板侧 domain_bridge remap；六机自包含形态改指 target_*。
       kick_targets_enable: true # 运行期可 ros2 param set /brain_node zl_io.kick_targets_enable false
-      goal_line_x: 7.0 # 门线（场地系 x，adult_size 为 7.0）
+      # goal_line_x: 7.0 # 不覆盖时使用场地长度的一半。
       goal_line_y: 0.0
       kick_targets_attack_sign: 1.0 # +1=进攻 +x 门；-1=镜像场地
       goal_z: -0.68 # 门心相对基座高度差（消费端只取 xy）
       kick_targets_publish_hz: 50.0
       kick_targets_pose_timeout_sec: 0.3 # 位姿过期即停发（零阶保持上一帧）
       kick_targets_nav_timeout_sec: 0.3
-      kick_targets_field_bound_x: 8.0 # 越界视为无效位姿
-      kick_targets_field_bound_y: 5.0
+      # 越界门限默认由场地尺寸派生，可在 config_local.yaml 覆盖。
       kick_targets_stable_required_sec: 1.0 # 连续有效多久才发
       kick_targets_jump_reset_m: 1.0 # 重定位跳变阈值
       kick_targets_jump_reset_rad: 0.5

@@ -265,11 +265,11 @@ Brain::~Brain()
 
 }
 
-void Brain::init()
+void Brain::init(const FieldDimensions *field_override, const std::vector<FieldMarker> &markers)
 {
     
     config = std::make_shared<BrainConfig>(this);
-    loadConfig();
+    loadConfig(field_override);
 
     data = std::make_shared<BrainData>();
     locator = std::make_shared<Locator>();
@@ -280,6 +280,25 @@ void Brain::init()
     visualizer = std::make_shared<VisualizationPublisher>(this);
 
     locator->init(config->fieldDimensions, config->get_min_marker_count(), config->get_max_residual());
+    if (!markers.empty()) {
+        locator->fieldMarkers = markers;
+        const auto old_markings = std::move(config->mapMarkings);
+        config->mapMarkings.clear();
+        for (const auto &marker : markers) {
+            const std::string type = marker.type == 'L'   ? "LCross"
+                                     : marker.type == 'T' ? "TCross"
+                                     : marker.type == 'X' ? "XCross"
+                                                          : "PenaltyPoint";
+            auto name = type + "_" + std::to_string(config->mapMarkings.size());
+            for (const auto &old : old_markings) {
+                if (old.type == type && std::hypot(old.x - marker.x, old.y - marker.y) < .2) {
+                    name = old.name;
+                    break;
+                }
+            }
+            config->mapMarkings.push_back({marker.x, marker.y, type, name});
+        }
+    }
 
    
     tree->init();
@@ -388,7 +407,7 @@ void Brain::init()
     publishFieldDimensions();
 }
 
-void Brain::loadConfig()
+void Brain::loadConfig(const FieldDimensions *field_override)
 {
     // 相机话题与内参以 vision.yaml 为准（实机单一来源）：brain 只读不写，
     // 未提供时回退到 vision.* 参数，保证不部署视觉时仍能启动。
@@ -401,7 +420,7 @@ void Brain::loadConfig()
         RCLCPP_WARN(get_logger(),
                     "vision_config_path %s not exists, camera topics/intrinsics fall back to brain params",
                     visionConfigPath.c_str());
-        config->handle();
+        config->handle(field_override);
         std::ostringstream oss;
         config->print(oss);
         prtDebug(oss.str());
@@ -480,7 +499,7 @@ void Brain::loadConfig()
                 config->depthCameraFx, config->depthCameraFy,
                 config->get_base_height_m());
 
-    config->handle();
+    config->handle(field_override);
 
     // playerRole [striker, goal_keeper]
     string _playerRole = config->get_player_role();

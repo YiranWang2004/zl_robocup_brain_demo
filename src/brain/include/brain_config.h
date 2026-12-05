@@ -189,7 +189,7 @@ public:
     void calcMapLines();
     void calcMapMarkings();
 
-    void handle();
+    void handle(const FieldDimensions *field_override = nullptr);
     
     void print(ostream &os);
 

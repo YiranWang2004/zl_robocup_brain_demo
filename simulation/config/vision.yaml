@@ -1,0 +1,3 @@
+# Synthetic image coordinates correspond to the server's 120-degree See field.
+camera:
+  intrin: {fx: 184.752086, fy: 138.564065, cx: 320.0, cy: 240.0}

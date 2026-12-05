@@ -1,0 +1,60 @@
+{
+  "runtime_version": "1.2.26 amd64",
+  "files": [
+    {
+      "destination": "z01_pa_walk.yaml",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/config/z01_pa_walk.yaml",
+      "sha256": "dab6e3cd6392e0e4090a860ad0f87bb00315450912ff447bab8305f871d699b9"
+    },
+    {
+      "destination": "t4_kicking.yaml",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/config/t4_kicking.yaml",
+      "sha256": "88524fb63ae9a1bc864e9503375cf9f951a29d76fda639b638f759437134aad0"
+    },
+    {
+      "destination": "z01_amp_recovery.yaml",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/config/z01_amp_recovery.yaml",
+      "sha256": "c5241fcee84a4f979a2b694efb4078069b1447f52ff06e8e94207638f8ba30ba"
+    },
+    {
+      "destination": "z01_pa_walk.onnx",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/model/z01_pa_walk.onnx",
+      "sha256": "a58aaa1434f3a53d96cf27939c22b1f80e93d76a100846086691955f46b33d3d"
+    },
+    {
+      "destination": "t4_kicking.onnx",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/model/t4_kicking.onnx",
+      "sha256": "4a1aa83c332daeecd07ff92cd75626686c51387dacbacd548a27a2b390e7322a"
+    },
+    {
+      "destination": "z01_amp_recovery_25800_1021.onnx",
+      "source": "install/robot_rl_manager/share/robot_rl_manager/model/z01_amp_recovery_25800_1021.onnx",
+      "sha256": "9caa03c7c0aa9ee4fd47f9d2565a4b771a326cd37fd183170711d1c8dae8ebe7"
+    },
+    {
+      "destination": "v27.json",
+      "source": "install/robot_odometry/share/robot_odometry/model/v27.json",
+      "sha256": "89709aa84c6a5f1b7611a039b9c32867c890240c9c9855feb4b8beb2291623af"
+    },
+    {
+      "destination": "v27.onnx",
+      "source": "install/robot_odometry/share/robot_odometry/model/v27.onnx",
+      "sha256": "745b3a71c15ff41efd2a609d531c0685f6a721e67117ecd826afbec602f913f6"
+    },
+    {
+      "destination": "librobot_common.a",
+      "source": "install/robot_common/lib/librobot_common.a",
+      "sha256": "86df55f4314934d08b23036d9b9279f59e67e5f3646e43d92bd2b9d8164c6151"
+    },
+    {
+      "destination": "include/robot_common/ankle_transform.hpp",
+      "source": "install/robot_common/include/robot_common/ankle_transform.hpp",
+      "sha256": "10324c7d81bd3e06a376f445238d8691acefa8321802682be25483e41e722e23"
+    },
+    {
+      "destination": "LICENSE",
+      "source": "LICENSE",
+      "sha256": "6f069590ad120df4405808384bf203eeab65e02e2b845be99b37f6c1eb5dd193"
+    }
+  ]
+}

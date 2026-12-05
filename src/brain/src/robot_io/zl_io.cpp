@@ -24,9 +24,13 @@ constexpr double kOdomFutureToleranceSec = 0.02;
 // “卡住不发速度”或“提前失效”。
 double monoNowSec()
 {
+#ifdef Z01_SIMULATION
+  return rclcpp::Clock().now().seconds();
+#else
   return std::chrono::duration<double>(
            std::chrono::steady_clock::now().time_since_epoch())
     .count();
+#endif
 }
 
 // 参数读取：优先取 yaml 覆盖值，未声明过则以默认值声明。

@@ -539,3 +539,8 @@ engine 与 TensorRT/CUDA/GPU 版本绑定。换 JetPack 或换机器后需重新
 - 发布前用 `git log -S'<敏感值>'` 检查历史提交；如果历史中包含旧的现场 IP、绝对路径
   或标定值，需要重写历史（例如 `git filter-repo`）或从干净历史重新初始化仓库。
 - 修改模型或配置默认值后，同步更新本文档的“已知限制”和参数表。
+
+
+## rcssservermj 原生仿真适配
+
+新增 Z01 3v3 middle / large 客户端，支持真值与测量定位；启动、接口和当前运控兼容性限制见 [simulation/README.md](simulation/README.md)。
