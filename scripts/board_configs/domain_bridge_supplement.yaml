@@ -1,0 +1,92 @@
+# brain_zl_bridge 补充映射：只转发 zl_robot 原版白名单（zl_robot/config/domain_bridge_robot.yaml）
+# 之外、桥接节点所依赖的话题。
+#
+# 用途：真机场景下与 zl_robot run.sh bridge 模式自带的 domain_bridge 并存运行
+#       （topic 集合互不重叠，不会产生重复转发）。
+# 同机由 start_bridge.sh robot 自动拉起；板子+NX 部署时本映射必须运行在板子侧，NX 不重复转发。
+# 补充项（7）：nav_all / odom / recovery_state / ground_truth/pose / ground_truth/ball / head_pose / head_to_base。
+topics:
+  # 头部位姿（zl_robot head_pose_node 计算并发布，bridge 不再合成，纯转发给 brain/vision）。
+  # QoS 必须 reliable：发布端（rclpy 默认深度 10）与 vision/brain 订阅端均为 RELIABLE，
+  # 若配 best_effort 会触发 RELIABILITY_QOS_POLICY 不兼容，订阅端收不到任何消息 。
+  /robot/head_pose:
+    type: geometry_msgs/msg/Pose
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: reliable
+      history: keep_last
+      depth: 5
+
+  # 相机在躯干系（torso_link 原点、去 yaw、不含 base_height）的位姿。
+  # vision/brain 的 eye→base 外参链订阅此话题（不再自己减 base_height）；
+  # 与 head_pose（骨盆系、过 waist_yaw）分开，避免感知链路随腰部扭转。
+  /robot/head_to_base:
+    type: geometry_msgs/msg/Pose
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: reliable
+      history: keep_last
+      depth: 5
+
+  # IMU 导航数据：brain_zl_bridge 用于 /low_state 的 IMU rpy 字段。
+  /robot/imu/nav_all:
+    type: yesense_interface/msg/NavAll
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5
+
+  # 本体里程计（robot_odometry 的 bringup 默认话题，多机仿真另走 multi 模板）。
+  /robot/odometry/odom:
+    type: nav_msgs/msg/Odometry
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5
+
+  # 跌倒恢复状态（zl_robot 暂缺，提供后自动接通；契约见 docs/02_interface/zl_robot_required_interfaces.md）。
+  /robot/recovery_state:
+    type: std_msgs/msg/UInt8MultiArray
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5
+
+  # 真值旁路（动捕/仿真节点发布，场地系；真值源未发布时无流量）。
+  /robot/ground_truth/pose:
+    type: geometry_msgs/msg/Pose2D
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5
+
+  # 真值旁路球位置（动捕/仿真节点发布，场地系；真值源未发布时无流量）。
+  /robot/ground_truth/ball:
+    type: geometry_msgs/msg/Point
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5
+
+  # router 当前活跃意图（10→100）：bridge 的踢球交接需要跟随当前会话的 source/priority，
+  # 否则会话被手柄 teleop(0) 锁存时 api(50) 的 mode/model 切换会被静默拒绝。
+  /robot/router/active_intent:
+    type: robot_interfaces/msg/RobotIntent
+    from_domain: 10
+    to_domain: 100
+    qos:
+      reliability: best_effort
+      history: keep_last
+      depth: 5

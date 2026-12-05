@@ -1,0 +1,58 @@
+# 球检测/球门位姿的跨域映射（3588 板侧）。
+#
+# 背景：vision（域 100）发布 /soccer/ball（vision_interface/msg/Ball），
+# 而 zl_robot 的 robot_rl_manager_node（域 10）订阅同名话题、类型为
+# robot_interfaces/msg/Ball。两者字段完全一致（header/x/y/confidence），
+# 但 ROS 2 类型名必须完全匹配，纯 domain_bridge 转发无法互通。
+#
+# NX 侧 brain 内的 BallFwd（robot_io/ball_fwd.cpp）先转成 robot_interfaces/Ball，
+# 发布到 /soccer/ball_robot（域 100）；本映射再把它接回
+# /soccer/ball（域 10）供 rl_manager 视觉踢球消费。
+#
+# 球门位姿同理：NX 侧 goal_pose_synth 用 Brain 场地系 robot_pose + 场地几何
+# 合成基座系门点/门外法线，发布到 /soccer/goal_{destination,normal}_robot
+# （域 100）；本映射 remap 到 rl_manager 订阅的
+# /robot/perception/target_destination|target_goal_normal（域 10）。
+# 不开 goal_pose_synth 时这两条无流量，rl_manager 仍用「基座正前 3m 假门」。
+#
+# 运行位置：3588 板，与 zl_robot 自带 base bridge、
+# ~/robotcup_exp/config/domain_bridge_supplement.yaml 并存
+# （topic 集合互不重叠，不会重复转发）。
+# 部署路径：~/robotcup_exp/config/domain_bridge_ball.yaml
+name: robot_ball_bridge
+
+topics:
+  /soccer/ball_robot:
+    type: robot_interfaces/msg/Ball
+    from_domain: 100
+    to_domain: 10
+    # 目标域（域 10）重命名为 rl_manager 订阅的原始话题名。
+    remap: /soccer/ball
+    qos:
+      reliability: reliable
+      history: keep_last
+      # 与 ball_type_adapter 一致取 10：vision 源 30Hz，depth=1 实测跨机后
+      # 掉到 7~8Hz，无法满足 rl_manager 的球历史窗口。
+      depth: 10
+
+  # 门中心（基座系 Point）：t4_kicking 的 goal_pos（context 会再转地面系）。
+  /soccer/goal_destination_robot:
+    type: geometry_msgs/msg/Point
+    from_domain: 100
+    to_domain: 10
+    remap: /robot/perception/target_destination
+    qos:
+      reliability: reliable
+      history: keep_last
+      depth: 10
+
+  # 门口外法线（基座系单位向量）：t4_kicking 的 goal_dir = atan2(-ny, -nx)。
+  /soccer/goal_normal_robot:
+    type: geometry_msgs/msg/Vector3
+    from_domain: 100
+    to_domain: 10
+    remap: /robot/perception/target_goal_normal
+    qos:
+      reliability: reliable
+      history: keep_last
+      depth: 10
