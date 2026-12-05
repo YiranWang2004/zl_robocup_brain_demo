@@ -12,22 +12,22 @@ else()
     find_package(Ceres REQUIRED)
   endif()
 
-  add_library(robot_vision_calibration SHARED calibration.cpp
+  add_library(soccer_vision_calibration SHARED calibration.cpp
                                                 board_detector
                                                 )
-  target_link_libraries(robot_vision_calibration PUBLIC ${OpenCV_LIBRARIES}
+  target_link_libraries(soccer_vision_calibration PUBLIC ${OpenCV_LIBRARIES}
                                                           ${YAML_CPP_LIBRARIES}
-                                                          robot_vision_base
+                                                          soccer_vision_base
                                                           Ceres::ceres
                                                           )
 
   add_executable(calibration_node calibration_node.cpp
                                   ../img_bridge.cpp)
 
-  target_link_libraries(calibration_node robot_vision_base
-                                         robot_vision_pose_estimator
+  target_link_libraries(calibration_node soccer_vision_base
+                                         soccer_vision_pose_estimator
                                          yolov8_model
-                                         robot_vision_calibration
+                                         soccer_vision_calibration
                                          ${typesupport_target}
                                        )
 
@@ -43,6 +43,6 @@ else()
 install(TARGETS calibration_node
   DESTINATION lib/${PROJECT_NAME})
 
-install(TARGETS robot_vision_calibration
+install(TARGETS soccer_vision_calibration
         DESTINATION lib)
 endif()

@@ -1,9 +1,6 @@
 # add_definitions(-DAPI_EXPORTS)
 
-if(NOT DEFINED CUDA_ROOT)
-  set(CUDA_ROOT "/usr/local/cuda" CACHE PATH "CUDA toolkit root")
-endif()
-set(CMAKE_CUDA_COMPILER "${CUDA_ROOT}/bin/nvcc")
+set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
 enable_language(CUDA)
 
 set(SRCS block.cpp
@@ -17,6 +14,9 @@ set(SRCS block.cpp
          )
 
 add_library(yolov8_trt SHARED ${SRCS})
+set_target_properties(yolov8_trt PROPERTIES
+    CUDA_ARCHITECTURES 87
+)
 target_link_libraries(yolov8_trt PRIVATE nvinfer
                                          cudart
                                  PUBLIC ${OpenCV_LIBS})

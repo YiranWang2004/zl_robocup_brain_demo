@@ -1,4 +1,4 @@
-#include "robot_vision/base/pointcloud_process.h"
+#include "soccer_vision/base/pointcloud_process.h"
 
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/filters/statistical_outlier_removal.h>
@@ -6,7 +6,7 @@
 #include <pcl/segmentation/sac_segmentation.h>
 #include <pcl/visualization/pcl_visualizer.h>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 void VisualizePointCloud(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud) {
     // Create a PCLVisualizer object
@@ -96,7 +96,7 @@ void VisualizePointCloudSphere(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr &clo
 }
 
 void CreatePointCloud(pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud, const cv::Mat &depth_image, const cv::Mat &rgb_image, const cv::Rect &bbox,
-                      const robot_vision::Intrinsics &intrinsics) {
+                      const soccer_vision::Intrinsics &intrinsics) {
     const cv::Rect image_bounds(0, 0, std::min(depth_image.cols, rgb_image.cols),
                                 std::min(depth_image.rows, rgb_image.rows));
     const cv::Rect sample = bbox & image_bounds;
@@ -120,7 +120,7 @@ void CreatePointCloud(pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud, const cv::M
 }
 
 void CreatePointCloud(pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud, const cv::Mat &depth_image, const cv::Mat &rgb_image,
-                      const robot_vision::Intrinsics &intrinsics) {
+                      const soccer_vision::Intrinsics &intrinsics) {
     cv::Rect bbox(0, 0, depth_image.cols, depth_image.rows);
     CreatePointCloud(cloud, depth_image, rgb_image, bbox, intrinsics);
 }
@@ -234,4 +234,4 @@ void PlaneFitting(std::vector<float> &plane, float &confidence,
     // VisualizePointCloudandPlane(cloud, plane, point.x, point.y, point.z);
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

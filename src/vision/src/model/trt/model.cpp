@@ -1,10 +1,10 @@
 #include <math.h>
 #include <iostream>
 
-#include "robot_vision/model/trt/block.h"
-#include "robot_vision/model/trt/calibrator.h"
-#include "robot_vision/model/trt/config.h"
-#include "robot_vision/model/trt/model.h"
+#include "soccer_vision/model//trt/block.h"
+#include "soccer_vision/model//trt/calibrator.h"
+#include "soccer_vision/model//trt/config.h"
+#include "soccer_vision/model//trt/model.h"
 
 #if (NV_TENSORRT_MAJOR == 8) && (NV_TENSORRT_MINOR == 6)
 

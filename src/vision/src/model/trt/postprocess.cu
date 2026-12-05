@@ -1,8 +1,8 @@
 //
 // Created by lindsay on 23-7-17.
 //
-#include "robot_vision/model/trt/postprocess.h"
-#include "robot_vision/model/trt/types.h"
+#include "soccer_vision/model//trt/postprocess.h"
+#include "soccer_vision/model//trt/types.h"
 
 static __global__ void decode_kernel_obb(float* predict, int num_bboxes, float confidence_threshold, float* parray,
                                          int max_objects) {

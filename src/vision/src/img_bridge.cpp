@@ -1,4 +1,4 @@
-#include "robot_vision/img_bridge.h"
+#include "soccer_vision/img_bridge.h"
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
@@ -82,7 +82,7 @@ int getCvType(const std::string &encoding) {
     throw Exception("Unrecognized image encoding [" + encoding + "]");
 }
 
-namespace robot_vision {
+namespace soccer_vision {
 
 cv::Mat toCVMat(const sensor_msgs::msg::Image &source) {
     // Special handling for MONO16 (depth images)
@@ -184,4 +184,4 @@ cv::Mat toCVMat(const sensor_msgs::msg::Image &source) {
     return mat_swap;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

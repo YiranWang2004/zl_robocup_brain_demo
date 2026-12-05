@@ -1,13 +1,13 @@
-#include "robot_vision/pose_estimator/pose_estimator.h"
+#include "soccer_vision/pose_estimator/pose_estimator.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-#include "robot_vision/base/misc_utils.hpp"
-#include "robot_vision/base/pointcloud_process.h"
+#include "soccer_vision/base/misc_utils.hpp"
+#include "soccer_vision/base/pointcloud_process.h"
 
-namespace robot_vision {
+namespace soccer_vision {
 
 namespace {
 
@@ -64,7 +64,7 @@ void BallPoseEstimator::Init(const YAML::Node &node) {
     fitting_distance_threshold_ = as_or<float>(node["fitting_distance_threshold"], 0.01);
     minimum_cluster_size_ = as_or<int>(node["minimum_cluster_size"], 100);
     minimum_inlier_ratio_ = as_or<float>(node["minimum_inlier_ratio"], 0.4F);
-    filter_distance_ = as_or<float>(node["filter_distance"], 1.2);
+    filter_distance_ = as_or<float>(node["filter_distance"], 1.25F);
     check_ball_height_ = as_or<bool>(node["check_ball_height"], false);
     std::cout << "filter_distance: " << filter_distance_ << std::endl;
 }
@@ -83,8 +83,11 @@ Pose BallPoseEstimator::EstimateByDepth(const Pose &p_eye2base, const DetectionR
     if (!use_depth_ || depth.empty()) return Pose();
 
     auto pose = EstimateByColor(p_eye2base, detection, cv::Mat());
-    if (cv::norm(pose.getTranslationVec()) > filter_distance_) return pose;
-    std::cout << "ball distance by color: " << cv::norm(pose.getTranslationVec()) << std::endl;
+    const auto position = pose.getTranslationVec();
+    const double projected_distance = std::hypot(static_cast<double>(position[0]),
+                                                static_cast<double>(position[1]));
+    if (projected_distance >= filter_distance_) return pose;
+    std::cout << "ball distance by color: " << projected_distance << std::endl;
 
     cv::Point3f center_camera;
     if (EstimateCenterInCamera(detection, rgb, depth, center_camera) != CenterFitStatus::Valid) {
@@ -622,4 +625,4 @@ cv::Mat DrawFieldLineSegments(cv::Mat &img, const std::vector<FieldLineSegment> 
     return display;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

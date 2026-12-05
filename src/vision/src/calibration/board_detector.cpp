@@ -1,8 +1,8 @@
-#include "robot_vision/calibration/board_detector.h"
+#include "soccer_vision/calibration/board_detector.h"
 
 #include <opencv2/opencv.hpp>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 Pose BoardDetector::getBoardPose() {
     cv::Mat rvec;
@@ -47,4 +47,4 @@ bool BoardDetector::DetectBoard(const cv::Mat &img) {
     return found;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

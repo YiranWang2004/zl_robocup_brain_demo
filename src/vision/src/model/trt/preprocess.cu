@@ -1,5 +1,5 @@
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/preprocess.h"
+#include "soccer_vision/model//trt/cuda_utils.h"
+#include "soccer_vision/model//trt/preprocess.h"
 
 static uint8_t* img_buffer_host = nullptr;
 static uint8_t* img_buffer_device = nullptr;

@@ -4,9 +4,9 @@
 #include <opencv2/dnn/dnn.hpp>
 
 #if (NV_TENSORRT_MAJOR == 8) && (NV_TENSORRT_MINOR == 6)
-#include "robot_vision/model/trt/calibrator.h"
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/utils.h"
+#include "soccer_vision/model/trt/calibrator.h"
+#include "soccer_vision/model/trt/cuda_utils.h"
+#include "soccer_vision/model/trt/utils.h"
 
 
 Int8EntropyCalibrator2::Int8EntropyCalibrator2(int batchsize, int input_w, int input_h, const char* img_dir, const char* calib_table_name,

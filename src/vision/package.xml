@@ -2,8 +2,8 @@
 <package format="3">
     <name>vision</name>
     <version>1.0.0</version>
-    <description>RoboCup soccer vision node: YOLOv8 detection and segmentation with TensorRT or ONNX Runtime.</description>
-    <maintainer email="dev@robotcup.local">Soccer Team</maintainer>
+    <description>Accerated Revised Yolo v8 tiny model by using Nvidia TensorRT</description>
+    <maintainer email="vision-maintainers@example.invalid">Vision Maintainers</maintainer>
     <license>BSD</license>
     <buildtool_depend>ament_cmake</buildtool_depend>
     <depend>boost</depend>

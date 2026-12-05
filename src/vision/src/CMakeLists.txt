@@ -8,12 +8,13 @@ endif()
 
 add_executable(vision_node main.cpp 
                            img_bridge.cpp
+                           vision_run_log.cpp
                            vision_node.cpp)
 
 
 target_link_libraries(vision_node 
-                                     robot_vision_base
-                                     robot_vision_pose_estimator
+                                     soccer_vision_base
+                                     soccer_vision_pose_estimator
                                      yolov8_model
                                      ${typesupport_target}
                                      )

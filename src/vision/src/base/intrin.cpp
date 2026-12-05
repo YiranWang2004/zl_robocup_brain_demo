@@ -1,8 +1,8 @@
-#include "robot_vision/base/intrin.h"
+#include "soccer_vision/base/intrin.h"
 
 #include <stdexcept>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 // TODO(SS): check input distortion coeffs length
 
@@ -122,4 +122,4 @@ cv::Point2f Intrinsics::UnDistort(const cv::Point2f &point) const {
     return undistorted_point;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

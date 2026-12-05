@@ -2,13 +2,13 @@
 #include <fstream>
 #include <iostream>
 #include <opencv2/opencv.hpp>
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/logging.h"
-#include "robot_vision/model/trt/model.h"
-#include "robot_vision/model/trt/postprocess.h"
-#include "robot_vision/model/trt/preprocess.h"
-#include "robot_vision/model/trt/utils.h"
-#include "robot_vision/model/trt/impl.h"
+#include "soccer_vision/model/trt/cuda_utils.h"
+#include "soccer_vision/model/trt/logging.h"
+#include "soccer_vision/model/trt/model.h"
+#include "soccer_vision/model/trt/postprocess.h"
+#include "soccer_vision/model/trt/preprocess.h"
+#include "soccer_vision/model/trt/utils.h"
+#include "soccer_vision/model/trt/impl.h"
 
 #if (NV_TENSORRT_MAJOR == 8) && (NV_TENSORRT_MINOR == 6)
 Logger gLogger;

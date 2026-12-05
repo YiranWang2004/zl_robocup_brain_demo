@@ -1,8 +1,8 @@
-#include "robot_vision/base/pose.h"
+#include "soccer_vision/base/pose.h"
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Matrix3x3.h>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 Pose::Pose(const float &x, const float &y, const float &z,
            const float &roll, const float &pitch, const float &yaw) {
@@ -123,4 +123,4 @@ std::vector<double> Pose::getQuaternionVec() const {
 
     return {quaternion.x(), quaternion.y(), quaternion.z(), quaternion.w()};
 }
-} // namespace robot_vision
+} // namespace soccer_vision
