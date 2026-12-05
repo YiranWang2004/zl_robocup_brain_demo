@@ -113,7 +113,8 @@ void KickTargets::init()
   // 总开关每拍读取（运行期 ros2 param set 即时生效，与原 goal_pose_synth 一致）。
   paramOrDefault<bool>(brain_, "zl_io.kick_targets_enable", true);
 
-  goal_line_x_ = paramOrDefault<double>(brain_, "zl_io.goal_line_x", 7.0);
+  goal_line_x_ = paramOrDefault<double>(brain_, "zl_io.goal_line_x", 0.0);
+  if (goal_line_x_ == 0.0) goal_line_x_ = brain_->config->fieldDimensions.length / 2.0;
   goal_line_y_ = paramOrDefault<double>(brain_, "zl_io.goal_line_y", 0.0);
   attack_sign_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_attack_sign", 1.0);
   goal_z_ = paramOrDefault<double>(brain_, "zl_io.goal_z", -0.68);
@@ -121,8 +122,10 @@ void KickTargets::init()
   publish_hz_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_publish_hz", 50.0);
   pose_timeout_sec_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_pose_timeout_sec", 0.3);
   nav_all_timeout_sec_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_nav_timeout_sec", 0.3);
-  field_bound_x_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_field_bound_x", 8.0);
-  field_bound_y_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_field_bound_y", 5.0);
+  field_bound_x_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_field_bound_x", 0.0);
+  field_bound_y_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_field_bound_y", 0.0);
+  if (field_bound_x_ <= 0.0) field_bound_x_ = brain_->config->fieldDimensions.length/2.0 + 0.5;
+  if (field_bound_y_ <= 0.0) field_bound_y_ = brain_->config->fieldDimensions.width/2.0 + 0.5;
   stable_required_sec_ =
     paramOrDefault<double>(brain_, "zl_io.kick_targets_stable_required_sec", 1.0);
   jump_reset_m_ = paramOrDefault<double>(brain_, "zl_io.kick_targets_jump_reset_m", 1.0);

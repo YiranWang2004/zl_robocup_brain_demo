@@ -1,0 +1,464 @@
+# ==============================================================================
+# 低速档 Brain 配置（drop-in 替换 config.yaml）
+# ------------------------------------------------------------------------------
+# 用途：需要把整机速度压回 ~1.2 m/s 档（对照测试 / 保守场次 / 调试定位）时，
+#       用本文件直接替换 config.yaml。只改速度与避障相关的 16 个键，其余与基线一致。
+#
+# 替换（在目标机 NX 上执行；config.yaml 是 symlink-install 的软链，替换后只需重启 brain）：
+#   cd ~/robotcup_combine/robocup_demo/src/brain/config
+#   cp -a config.yaml config.yaml.bak.$(date +%m%d_%H%M)
+#   cp -a config_low_speed.yaml config.yaml
+#   bash ~/robotcup_combine/scripts/joint_test/nx_ctl.sh restart-brain
+# 回滚：
+#   cd ~/robotcup_combine/robocup_demo/src/brain/config
+#   cp -a config.yaml.bak.<时间戳> config.yaml && bash .../nx_ctl.sh restart-brain
+#
+# 判据（重启后核对生效值）：ros2 param get /brain_node robot.vx_limit  => 1.2
+#                            bash scripts/joint_test/check_brain_params.sh
+#
+# 注意：下一次 deploy_to_nx.sh 会把 src 侧的 config.yaml 覆盖回去，
+#   即“低速档”会被同步流程自动撤销；长期使用请把本文件内容合并回 config.yaml。
+#
+# 本文件与高速基线的差异（就这 16 个键）：
+#   robot.vx_limit                 2.2  -> 1.2
+#   robot.vy_limit                 0.6  -> 0.4
+#   robot.vtheta_limit             1.6  -> 1.2
+#   robot.accel_limit_vx           3.5  -> 2.5
+#   robot.accel_limit_vy           1.8  -> 1.2
+#   robot.accel_limit_vtheta       10.0 -> 8.0
+#   robot.decel_limit_vx           4.5  -> 0   （0 = 回退到加速度值，取消加减速分离）
+#   robot.decel_limit_vy           2.0  -> 0
+#   robot.decel_limit_vtheta       12.0 -> 0
+#   obstacle_avoidance.chase_ao_safe_dist    3.0  -> 1.8
+#   obstacle_avoidance.avoid_min_clearance_m 1.3  -> 0.8
+#   obstacle_avoidance.avoid_speed           0.9  -> 0.5
+#   obstacle_avoidance.max_x                 4.0  -> 3.0
+#   obstacle_avoidance.collision_threshold   0.55 -> 0.45
+#   obstacle_avoidance.safe_distance         3.0  -> 2.0
+#   zl_io.kick_settle_suppress_sec           1.2  -> 0.8
+#
+# 刻意保留（与速度档无关的安全项，低速下依然生效）：
+#   robot.vx_limit_backward 0.35、robot.brake_decel 1.3 / brake_latency 0.20、
+#   strategy.limit_near_ball_speed true / near_ball_speed_limit 0.6 / near_ball_range 2.2、
+#   obstacle_avoidance.speed_envelope_*（ceiling 2.2 在 vx_limit=1.2 下不成为约束）。
+#
+# 本文件“管不到”的项在行为树 XML 里（改本文件无效）。被全局 vx_limit=1.2 截断后，
+#   仍高于“原始低速档”的：Kick 净前向 = 1.6×vx_factor0.5 = 0.8（原始 0.4）、
+#   Assist 1.0（原始 0.5）、Adjust 1.0 / 切向 1.1（原始 0.7 / 0.7）、
+#   GoToReady 1.4→截到 1.2（原始 0.7）；GK Kick 2.4→截到 0.6（与原始 0.6 等价）。
+#   要完全复刻原始低速档需另改：subtree_striker_play.xml（Chase/Assist/Adjust/Kick/cross
+#   + chase_threshold）、subtree_find_ball.xml、subtree_striker_freekick.xml、
+#   subtree_goal_keeper_play.xml、game.xml（SimpleChase/Kick/GoToReady）。
+#
+# 本文件由 scripts/joint_test/gen_low_speed_cfg.py 从 config.yaml 生成；
+# config.yaml 大改后请重跑该脚本，不要手工双维护两份文件：
+#   python3 scripts/joint_test/gen_low_speed_cfg.py
+# 脚本内置自检：解析两份 YAML 并逐键 diff，差异必须恰好 16 个。
+# ==============================================================================
+
+brain_node:
+  ros__parameters:
+    game:
+      team_id: 29 # must be consistent with GameControl
+      player_id: 1 # 1 | 2 | 3 | 4 | 5
+      field_type: "rcap_large" # 2026RCAP Large；也可选 adult_size | kid_size | robo_league
+      player_role: "striker" # striker | goal_keeper
+      treat_person_as_robot: false
+      number_of_players: 3
+      
+    # 所有行走指令的基础近距制动；与主动绕行开关独立。依赖有效感知，不保证盲区无碰撞。
+    motion_safety:
+      enabled: true
+      depth_guard_enabled: true
+      robot_guard_enabled: true
+      robot_confidence_threshold: 50.0
+      teammate_min_separation: 0.85
+      teammate_max_age_ms: 300.0
+      obstacle_clearance: 0.55
+      deceleration: 2.5
+      reaction_s: 0.25
+
+    robot:
+      robot_name: "" # When multiple robots exist, specify e.g. "robot0", "robot1"; leave empty for single robot
+      robot_height: 0.8 # 1.12 for T1
+      odom_factor: 0.8 # 1.2 for T1
+      vx_factor: 0.50
+      yaw_offset: 0.0
+      # 注意：vx_factor 只折 crabWalk 路径的 vx（x/y 位移比标定补偿），
+      # 与 speed_scale 语义不同，勿混用。
+      # 低速档：行进上限 1.2 / 0.4 / 1.2（高速基线 2.2 / 0.6 / 1.6，见 config.yaml）。
+      vx_limit: 1.2
+      vy_limit: 0.4
+      vtheta_limit: 1.2
+      # 后退（vx<0）单独上限：vx_limit 正负对称，1.2 意味着任何节点都能要求 1.2 m/s 后退。
+      # 低速档保留 0.35（原始 1.0 档为 0.25）；<=0 或 >= vx_limit 等于关闭。
+      vx_limit_backward: 0.35
+      # 2026-11-05：3588 侧取消速度映射缩减后，本体按下发值 1:1 执行（旧版本实际约折半）。
+      # 1.0 = 保持新真实速度；需要快速回退到旧手感时设为 0.5（等价旧映射），重启 brain 即生效。
+      # 只作用于 setVelocity 出口的“下发值→本体”一段，min_v* 与各 *limit 仍按本体侧单位解释。
+      speed_scale: 1.0
+      # 下限抬升按合速度模而非逐轴：本体对「合模 < 0.1 m/s」不响应，min_lin_speed 是抬升
+      # 门限（0.12 = 死区 0.1 + 20% 余量），按比例放大、方向不变，后退方向不放大。
+      # min_vx/min_vy 仍保留，行为树侧用它们判断“某分量是否可表达”；值随速度系数一并折半。
+      min_lin_speed: 0.12
+      # min_vx/min_vy 现已不参与下发抬升，仅保留给行为树判“某分量是否可表达”（避障微偏转归零）。
+      min_vx: 0.15 # 行为树侧：vx 分量死区判据（不再用于 setVelocity 抬升）
+      min_vy: 0.15 # 行为树侧：vy 分量死区判据（不再用于 setVelocity 抬升）
+      min_vtheta: 0.12 # 角速度单位不同，仍单独抬升
+      # 球方位→角速度的跟踪增益（SimpleChase / GoToGoalBlocking / Assist 原为硬编码 *4.0）。
+      # 2.0 ≈ 提速前的等效增益；|yaw| < deadband 直接归零，
+      # 避免 min_vtheta 抬升把近零方位误差放大成持续原地转。
+      yaw_track_gain: 2.0
+      yaw_track_deadband: 0.08
+      # 转向 D 项增益，作用在 odom 实测角速度上（非误差差分，目标跳变不产生微分尖峰）：
+      # vtheta = Kp*err - damping*omega，omega 涨到 Kp*err/damping 时输出归零、进入滑行段。
+      # <=0 时退化为原纯 P 行为（回退开关）。
+      yaw_track_damping: 0.20
+      # odom yaw 差分得到的角速度低通截止频率（Hz）；步态引起抖动时降到 5，响应迟钝升到 12。
+      yaw_rate_lpf_hz: 8.0
+      # 下发出口统一的斜率（加速度）限幅，替代各阶段各自打补丁；阶跃指令被摊成斜坡。
+      # 不消除方向反复（目标量在跳时来回仍在，只是变慢）；板端 rl_manager 另有 ≈2.5 m/s²
+      # 的平滑。0 = 关闭；三轴可独立调（横移最敏感，vy 给得最小）。
+      # 低速档：加速斜率回到 2.5 / 1.2 / 8.0（高速档 3.5 / 1.8 / 10.0）。
+      accel_limit_vx: 2.5      # m/s²
+      accel_limit_vy: 1.2      # m/s²
+      accel_limit_vtheta: 8.0 # rad/s²
+      # 减速（刹车）单独限幅：|指令| 变小或换向时生效。低速档置 0 = 回退到加速度值。
+      # 刹车只受摩擦/重心限制，可以比加速更阶；0 = 回退到对应的加速度值。
+      decel_limit_vx: 0      # m/s²
+      decel_limit_vy: 0      # m/s²
+      decel_limit_vtheta: 0 # rad/s²
+      # 距离-速度刹车模型参数（Brain::brakeSpeed）：v = −a·τ + √((a·τ)² + 2a·d)。
+      # 用于接球/绕后/包络等“按到目标的剩余距离限速”的场景，替代旧的 min(上限, 距离) 经验公式。
+      #   brake_decel   本体实际可达减速度（用于接球/到位/包络之外的距离封顶）
+      #   brake_latency 感知+决策+执行总滞后（深度 30ms + tick 10ms + 桥/步态 ~150ms）
+      # 2026-11-17：2.5 → 1.3。原值等于“刚好能停住”的零余量律（球距 2.0 m 就允许 2.13 m/s），
+      # 50 号机实测 2.37 m/s 峰值 + 0.9 s 位姿冻结 + 球位转记忆 → 必然撞球。取 1.3 后典型值：
+      # d=2.0→2.03、1.5→1.73、1.0→1.37、0.65→1.07、0.35→0.73、0.2→0.51 m/s（已含 0.26 的滞后项）。
+      # 注：speed_envelope_decel 仍为 2.5——包络另有静态余量（障碍 0.35 / 队友 0.70 / 边线 0.60），
+      # 两者语义不同，不要一起改；若要更保守先调这里的 brake_decel。
+      brake_decel: 1.3
+      brake_latency: 0.20
+      cmd_log_interval_ms: 1000 # setVelocity 日志节流间隔(ms)：>0 节流，0 逐拍全量输出（专项排查），<0 关闭
+      # 头部限位（rad）。pitch 是「相机光轴下俯角」，由 zl_io.head_pitch_offset_deg=-36
+      # 换算成 head_pitch 关节角。新头部相机相对 head_pitch_link 固定下俯 36°、pitch 关节
+      # 限位 ±25°，因此光轴只能落在 11°~61° 下俯（0.20~1.06 rad），不存在平视状态。
+      head_yaw_limit_left: 1.1
+      head_yaw_limit_right: -1.1
+      head_pitch_limit_up: 0.20 # 最抬头（下俯约 11.5°），再小会被机械限位夹住
+      head_pitch_limit_down: 1.06 # 最低头（下俯约 60.7°）
+      # 头部单一出口仲裁（2026-11-17，RobotClient::requestHead）：丢球时 CamFindBall(700ms)
+      # 与 CamFastScan(550ms) 同拍各发一套 6 点目标，按「优先级 + 驻留期」只放行一个：
+      # MoveHead > RLVisionKick > CamTrackBall > 扫场(FindBall) > CamScanField。
+      head_arb_stale_ms: 200.0   # 节点不再 tick 后多久算「不再请求」（约 20 拍）
+      head_arb_dedup_rad: 0.01   # 与上一条已下发目标的死区，小于它不重发
+      # 丢球扫场每点驻留（ms）：CamFindBall 与 CamFastScan 共用同一份点位/相位。
+      # 板端插值固定 0.5 s，低于 500 头部永远到不了位（内部夹到 ≥500）。
+      head_sweep_interval_ms: 550.0
+    
+    # 定位振荡取证（默认关闭）：>0 时按该频率打印 dbg/track——pose(场地图) / ballR(机器体系) /
+    # ballF(场地图) / range yaw det age / kickDir / decision。用途：区分“目标本身在跳”与
+    # “执行层在摆”——单看 setVelocity_out 无法区分。
+    debug:
+      track_log_hz: 0.0
+
+    # zl_robot 原生 I/O（RobotClient 直接收发；2026-11-03 起取代 brain_zl_bridge 进程）。
+    # 话题全部为 zl 契约原名，不带机器人名前缀/后缀（实机一机一图）。
+    zl_io:
+      # 头部：brain 下发相机光轴语义（弧度），zl external_node 期望关节角（度）。
+      # 反馈侧按同一偏置反向换算，两者必须成对，否则增量闭环会把安装角当误差。
+      head_yaw_sign: 1.0
+      head_pitch_sign: 1.0
+      head_yaw_offset_deg: 0.0
+      head_pitch_offset_deg: -36.0
+      fb_head_yaw_sign: 1.0
+      fb_head_pitch_sign: 1.0
+      # 意图（RobotIntent）身份：api 区间 50~99，取 50 与板侧 board_ctl.sh prep 同极
+      # （router 只在 candidate > active 时拒绝，同值可通过）。
+      intent_source: "api"
+      intent_priority: 50
+      intent_interval_sec: 0.8 # 状态机意图重发间隔（s）
+      # 踢球交接（config/mode + model/switch_model）跟随板侧 router 当前会话的
+      # source/priority；显式配置了 switch_model_intent_source/priority 时以显式值为准。
+      auto_match_intent_priority: true
+      switch_model_intent_source: ""
+      switch_model_intent_priority: -1
+      # 话题命名：单机用实机契约名；多机仿真由 launch 按 robot_name 注入
+      # topic_ns=/robot_0N、cmd_vel_topic=/robot_0N/cmd_vel。
+      topic_ns: "/robot"
+      cmd_vel_topic: "/cmd_vel"
+      # 默认保留本体原来源。旁路验收后才将 odom_topic 设为 /autoodom/selected，
+      # 同时设 odom_convention=consistent；新来源独立尺度默认为 1。
+      odom_convention: "legacy_world_position"
+      consistent_odom_scale: 1.0
+      kick_model_name: "t4_kicking"
+      kick_rl_timeout_sec: 8.0 # 切 RL 后最长等待回合结束（s）
+      restore_mix_attempts: 1 # 回切 MIX 的重发次数（router 无回执，>1 仅刷日志）
+      restore_mix_interval_sec: 0.8
+      # 踢球 motion ended 后的速度抑制窗（s，0=关闭）。
+      # 依据 2026-11-09 39 号机：击球瞬间本体仍在侧倾，motion ended 后 0.4 s 就发 vx=0.67
+      # 会把机身压翻（切回后 1 s 内侧倾 17°→81°）。窗内一律发零速并刷 zl_io/suppress 日志。
+      kick_settle_suppress_sec: 0.8
+
+      # ---- 真实球门位姿合成（原 goal_pose_synth 节点，已并入 Brain）----
+      # 门心与门外法线在场系是常量，有机器人位姿即可算基座系门位姿；默认输出域100 的
+      # /soccer/goal_*_robot，由板侧 domain_bridge remap；六机自包含形态改指 target_*。
+      kick_targets_enable: true # 运行期可 ros2 param set /brain_node zl_io.kick_targets_enable false
+      goal_line_x: 0.0 # 0 = 自动跟随场地半长（rcap_large 为 11 m）；正值显式覆盖
+      goal_line_y: 0.0
+      kick_targets_attack_sign: 1.0 # +1=进攻 +x 门；-1=镜像场地
+      goal_z: -0.68 # 门心相对基座高度差（消费端只取 xy）
+      kick_targets_publish_hz: 50.0
+      kick_targets_pose_timeout_sec: 0.3 # 位姿过期即停发（零阶保持上一帧）
+      kick_targets_nav_timeout_sec: 0.3
+      kick_targets_field_bound_x: 0.0 # 0=按当前场地半长+0.5m自动计算
+      kick_targets_field_bound_y: 0.0 # 0=按当前场地半宽+0.5m自动计算
+      kick_targets_stable_required_sec: 1.0 # 连续有效多久才发
+      kick_targets_jump_reset_m: 1.0 # 重定位跳变阈值
+      kick_targets_jump_reset_rad: 0.5
+      kick_targets_use_nav_tilt: true # 用 IMU roll/pitch 组基座系；false=yaw-only
+      kick_targets_max_tilt_deg: 25.0 # 倾角超限退化 yaw-only
+      goal_dest_topic: "/soccer/goal_destination_robot"
+      goal_normal_topic: "/soccer/goal_normal_robot"
+
+      # ---- 球检测类型转换（原 ball_type_adapter 节点，2026-11-03 并入）----
+      # vision_interface/Ball -> robot_interfaces/Ball，给 zl rl_manager 的踢球观测用。
+      ball_fwd_enable: true
+      ball_in_topic: "/soccer/ball"
+      ball_out_topic: "/soccer/ball_robot"
+
+    strategy:
+      assist_fast_return: false # 沿用配置/标准档保持原接应；显式 high 档由 launch 启用
+      assist_fast_vx_limit: 2.2 # 仅高速 Assist 生效，仍受全局限速与制动约束
+      # 队友出球通道：独立于深度追球绕行开关；接应者主动让路。
+      kick_lane_enabled: true
+      kick_lane_length: 3.5 # 从球向出球方向延伸的近端通道，米
+      kick_lane_half_width: 0.30 # 出球通道半宽，米（总宽0.60m）
+      kick_lane_prepare_range: 1.4 # 主攻接近球至此距离开始让位，米
+      kick_lane_yield_speed: 0.45 # 侧移合速度上限，米/秒
+      visual_kick_full_field: true # 全场向对方球门机会踢，守门员近距离球权优先
+      kick_activation_timeout_s: 4.0 # 等待推理确认；不是最短强制踢球时长
+      visual_kick_handoff_max: 0.55 # 米：先由Brain靠近，模型负责最后微调
+      visual_kick_handoff_ball_yaw: 0.80 # 约46度，不接手身体侧后方的球
+      visual_kick_handoff_body_yaw: 0.90 # 约52度，相对实际对方门方向
+      # 回位、定向找球和可信射门预测；不会放宽里程计/定位就绪门。
+      ready_robot_clearance_m: 0.85
+      ready_settle_s: 0.4
+      ready_turn_limit: 0.9
+      search_turn_speed: 0.35
+      search_walk_speed: 0.45
+      gk_intercept_gain: 1.8
+      # 守门清球：远端快速接近，近端朝对方门调整，再复用t4视觉踢球。
+      # 仍受全局“视觉踢”开关控制，关闭时守门拦截，不回退为无方向推进。
+      # 前锋和门将共用接管范围；同队保持一致。
+      gk_claim_inner_range: 3.0
+      gk_claim_outer_range: 2.6
+      gk_visual_clearance: true
+      gk_clear_chase_speed: 1.6
+      gk_clear_near_range: 1.0
+      gk_clear_handoff_max: 0.50
+      gk_clear_direction_tolerance: 0.40
+      gk_clear_body_tolerance: 0.60
+      ball_filter_alpha: 0.65
+      ball_confidence_threshold: 50.0
+      # 球位记忆时长（s）：超过即 ball_location_known=false，决策转入找球。该值同时门控
+      # CamTrackBall 的“丢球后继续朝最后方向转头”宽限期，过小会让宽限期失效；主要危害
+      # 已由 kBallFreshMs=300ms 的新鲜窗堵住，故不再取更小值（曾取 0.5）。
+      ball_memory_timeout: 1.2
+      tm_ball_dist_threshold: 2.0
+      # 队友球位共享（2026-11-10 P0）：
+      #   tm_ball_lag_max_ms    队友包新鲜度上限（超过不采信）
+      #   tm_ball_conflict_dist 本机检测与队友球位的冲突门限（超过以本机为准）
+      #   tm_ball_hint_peer_sep 贴身 hint 要求的最近队友距离
+      #   ball_src_guard_ms     球位来源 LOCAL/TM 切换后的禁踢保护窗
+      tm_ball_lag_max_ms: 300.0
+      tm_ball_conflict_dist: 1.0
+      tm_ball_hint_peer_sep: 1.5
+      ball_src_guard_ms: 150.0
+      # 球速估计（2026-11-16，门将拦截第 1 档）：把 30 Hz 的离散球位拟合成场系球速。
+      #   ball_est_window_s    拟合窗口；越大越平滑但滞后越多（0.35 ≈ 10 帧）
+      #   ball_est_max_speed   拟合结果超出即判检测跳变并重算（m/s）
+      #   ball_est_min_samples 样本数不足时不输出速度（防两帧噪声变假速度）
+      #   ball_est_reset_ms    无检测超过该时长清空（旧速度禁止用于外推）
+      ball_est_window_s: 0.35
+      ball_est_max_speed: 6.0
+      ball_est_min_samples: 3
+      ball_est_reset_ms: 500.0
+      # 门将球位新鲜度：超过 gk_ball_stale_ms 无新检测即不驱动站位（回 hold 守门，站位冻结）；
+      # 过线点预判只用 ≤ gk_ball_pred_max_age_ms 的球位（更旧时外推误差大于收益）。
+      # 注：站位节点自身的速度上限在 behavior_trees/subtrees/subtree_goal_keeper_play.xml
+      # （vx_limit/vy_limit），节点默认值 0.1/0.1 等于把门将钉在站位点上；
+      # 门将的 vy 由 GoToGoalBlockingPosition 逐次透传给 setVelocity 覆盖全局
+      # robot.vy_limit（0.4），只影响门将，前锋/Assist 仍走 0.4。
+      gk_ball_stale_ms: 500.0
+      gk_ball_pred_max_age_ms: 400.0
+      # 门将拦截几何（2026-11-17）：
+      #   gk_pred_min_speed   球速超过该值才做过线点预判。50 号机日志显示 1.9 m/s 的
+      #                       地滚球（原 0.35 门限能过）是 TTI 2.44 s 超窗才漏的，两者同改。
+      #   gk_pred_max_tti_s   预判时间窗：射门球 0.5~1.5 s 到线，但慢速地滚球到线需 2~3 s，
+      #                       原 2.0 s 上限使门将站在原地不动（实测 t=276 s 漏球）。
+      #   gk_target_track_mps 目标点速率上限，用于吸收定位跳变：50 号机 odom→field
+      #                       每 10 s 跳一次 >0.3 m（最大 5.38 m），跳变会把目标点整体搬走，
+      #                       使门将瞬时下发反向速度（cmd vy=-0.40 实测只走 -0.02）。
+      gk_pred_min_speed: 0.25
+      gk_pred_max_tti_s: 3.5
+      gk_target_track_mps: 0.6
+      # 门将 y 轴加速度上限：全局 accel_limit_vy=1.2 从 0 到 0.6 需 0.5 s，
+      # 在 1 s 级扑救窗口里占一半时间；2.5 与本体自身平滑值对齐。<=0 回退全局值。
+      gk_accel_vy: 3.5
+      # 近球限速（2026-11-17 启用，11-18 收紧到 0.6）：追球末段的硬上限，不依赖刹车模型精度。
+      # 依据 50 号机 11-18 场次：指令确实已降到 1.0（跨入 2.2 m 后恒为 1.00），但实测减速中位只有
+      # 2.30 m/s²（odom 尺度）→ 1.0 m/s 停住需 0.42~0.68 m（含 0.2 s 滞后），而越过瞬间球距只剩
+      # 0.22~0.27 m，物理上必然接触/冲过（球距<0.5 m 的样本里 19% 已越过球心面）。
+      # 取 0.6：停住只需 ≈0.23 m，与末段可用距离匹配。
+      # 注：本项只在 Chase 生效（StrikerDecide 在 1.10 m 交棒给 Adjust），1.10 m 以内的收口靠
+      #     subtree_striker_play.xml 的 Adjust vx_limit（已同步降到 0.6）。
+      limit_near_ball_speed: true
+      near_ball_speed_limit: 0.6
+      near_ball_range: 2.2
+      abort_kick_when_ball_moved: true
+      ball_out_threshold: 2.0
+      cooperation:
+        enable_role_switch: false
+        ball_control_cost_threshold: 20.0
+
+    obstacle_avoidance:
+      # 采样步长：16 -> 8（2026-10-27 实测）。3 m 处人体在 step=8 下每格约 15 点，
+      # step=16 时只剩 1/4，容易低于 occupancy_threshold 而被整格滤掉
+      # （实测 n=4 但 fwd=1e9 的成因之一）。4800 点/帧 @30Hz 开销仍可忽略。
+      depth_sample_step: 8
+      obstacle_min_height: 0.53
+      # 基座原点 -> 地面（odom 原点）的 +z 偏置，必须与 zl 侧 head_pose 的 base_height 一致。
+      # 深度点云转到 base 系、以及 obstacle_min_height 的基准都依赖它。
+      base_height_m: 0.83
+      grid_size: 0.2
+      # 低速档：栅格量程回到 3.0 m（高速档 4.0）。
+      max_x: 3.0
+      max_y: 5.0
+      exclusion_x: 0.4
+      exclusion_y: 0.5
+      ball_exclusion_radius: 0.0
+      ball_exclusion_height: 0.3
+      # 绝对点数阈值：单帧落入一格(0.2m)的采样点数（640x480/step16 时 2m 处约 9~10 点、
+      # 3m 处约 4 点）。噪声大上调到 8，但不要超过 10，否则 3m 处全部漏检。
+      # 注意它与球的 0-100 检测置信度不是同一量纲（球入库时会被抬到阈值之上）。
+      occupancy_threshold: 15.0
+      # 低速档：走廊半宽回到 0.45、safe_distance 回到 2.0（高速档 0.55 / 3.0）。
+      collision_threshold: 0.45
+      safe_distance: 2.0
+      avoid_secs: 3.0
+      enable_freekick_avoid: false
+      freekick_start_placing_safe_distance: 0.1
+      freekick_start_placing_avoid_secs: 2.5
+      obstacle_memory_msecs: 500.0
+      avoid_during_kick: false
+      kick_ao_safe_dist: 3.0
+      # 深度栅格已实测可用（人站正前 1.3 m 时 fwd=1.30、maxconf≈139，与 depth_probe 同帧
+      # 误差 <0.01 m）。chase_ao_safe_dist 必须小于 max_x(3.0)，否则任何方向都找不到
+      # “安全方向”、calcAvoidDir 恒返回 0、绕行退化成直行；1.8 留 1.2 m 余量。
+      avoid_during_chase: true
+      # 低速档：追球避障触发门限回到 1.8 m（高速档 3.0）。
+      chase_ao_safe_dist: 1.8
+      # 绕行角上限（度）：栅格只覆盖相机 FOV（水平半角约 40°）。实测 0.5 m 宽的人站在 1.3 m 处，
+      # 需要 ±30~35° 才能绕开；取 30 会频繁退化为“停车/减速”，故取 35（仍留 ~5° 盲区余量）。
+      avoid_max_offset_deg: 35.0
+      # 贴身区（m）：障碍近于此距离时不再做小角度绕行，直接停车。原因：distToObstacle 是
+      # “走廊有没有东西”而非距离场，小角度偏转会把障碍推出 collision_threshold 后返回 1e9，
+      # 回查会把 0.62 m 的障碍误判成“已绕开”（实测 dir 塌缩到 -2.9°）。
+      # 低速档：贴身停车门限回到 0.8 m（高速档 1.3）。
+      avoid_min_clearance_m: 0.8
+      # 绕行分支基准线速度（m/s）：Chase/Assist 共用，原先两处硬编码 0.5。
+      # 它不是限速阀——绕行时实际速度就是它（微偏转分支为 0.7×，停车分支为 0.5×），
+      # 与 vx_limit / XML vx_limit 均无关。低速档：回到 0.5（高速档 0.9）。
+      avoid_speed: 0.5
+      # ---- 速度包络（2026-11-17 第二版：线性 → 刹车距离模型） ----
+      # 旧式 v = gain×(d−margin) 在 2 m/s 档位数学上到不了上限（需 d≥3.0 = 栅格边缘），故改为
+      #    v = −a·τ + √((a·τ)² + 2a·max(0, d − margin))
+      # 其中 a = speed_envelope_decel（本体可达减速度）、τ = speed_envelope_latency（总滞后）。
+      # 典型曲线（a=2.5, τ=0.20, margin=0.35）：d=2.5→2.27、2.0→1.96、1.5→1.55、1.2→1.31、
+      # 1.0→1.10、0.8→0.88，再由 floor/ceiling 夹住。只降不升，调用方取 min(自身速度, cap)。
+      # clearance 取三者最小：沿行进方向的障碍走廊清距、最近存活队友距离、沿行进方向到边线距离。
+      # 关闭方式：speed_envelope_enable=false（或 ceiling<=0 直接取 robot.vx_limit）。
+      speed_envelope_enable: true
+      speed_envelope_decel: 2.5
+      speed_envelope_latency: 0.20
+      speed_envelope_floor: 0.7
+      speed_envelope_ceiling: 2.2
+      speed_envelope_margin: 0.35     # m，障碍：制动之外再留的静态余量
+      speed_envelope_tm_margin: 0.70  # m，队友清距里扣掉的余量（含双方运动）
+      speed_envelope_field_margin: 0.60 # m，边线清距里扣掉的余量
+      # 每帧发布深度点云 + 障碍栅格可视化（30 Hz 重操作），仅排查时开
+      publish_pointcloud: false
+
+    RLVisionKick:
+      enableAutoVisualKick: true
+      autoVisualKickEnableDistMin: 0.2
+      autoVisualKickEnableDistMax: 4.0
+      # 方位门已由行为树 XML 的 visual_kick_ball_front 取代（本键不再参与判定）
+
+    locator:
+      min_marker_count: 2
+      max_residual: 0.35
+      # 实验开关默认关闭，粒子数与航向半宽保留 Brain 原默认。
+      num_particles: 200
+      trust_yaw_half_width_deg: 1.0
+      # 几何与 trust_direction 拆分调度
+      split_schedule: true
+      split_retry_ms: 500.0
+      split_min_drift_m: 0.2
+      split_max_drift_m: 2.0
+      split_unbounded: false
+      max_drift_speed: 0.1
+      # 启用实验性 1M 多候选及歧义拒绝
+      one_m_multi_candidate: false
+      one_m_candidate_diagnostics: false
+      one_m_score_margin: 0.02
+      one_m_ambiguity_separation_m: 0.2
+      # 记录 TRUSTDIR 结果/搜索框和周期性调度次数
+      diagnostics: true
+      # 轨迹与定位成功事件诊断，默认关闭。
+      trace_enabled: true
+      trace_interval_sec: 0.1
+
+    enable_com: true
+
+      # 队内通信画像（原先只在 config_local.yaml，某台机漏同步会静默回落 false，多机通信
+      # 退化成单实例且无报错）。true = 队友表按 playerId 建键、每人独立单播端口
+      # （30000+teamId+playerId）；单机同跑多台 brain 必须，真机分机部署同样兼容。
+    comm:
+      multi_instance: true
+
+    recovery:
+      retry_max_count: 2
+
+    ground_truth:
+      # Localization bypass for mocap/simulation (default off). When enabled, subscribes
+      # /soccer/ground_truth_pose|ball (forwarded by brain_zl_bridge)：gt pose 直接标定定位
+      # （短路粒子滤波），gt ball 在持续发布期间覆盖视觉球。关闭时与旧行为一致。
+      enable_pose: false
+      enable_ball: false
+      ball_timeout_sec: 1.0 # seconds without a ground truth ball before it is considered lost
+
+    vision:
+        # 相机话题/内参以 vision.yaml 的 camera.* 为准（实机单一来源）；
+        # 下面的值仅在 vision.yaml 缺失该类键时兜底。
+        image_camera_info_topic: "/camera/camera/color/camera_info" # RealSense
+        depth_image_topic: "/camera/camera/aligned_depth_to_color/image_raw" # RealSense aligned depth
+        depth_camera_info_topic: "/camera/camera/aligned_depth_to_color/camera_info" # RealSense
+        # 深度订阅 QoS：reliable | best_effort，必须与相机发布端一致
+        # （现场用 ros2 topic info -v 查看 publisher 的 Reliability），错配会静默收不到。
+        depth_qos: "reliable"
+
+        # image_camera_info_topic: "/StereoNetNode/rectified_image" # d-robotics（旧）
+        # depth_image_topic: "/StereoNetNode/stereonet_depth" # d-robotics（旧）
+        # depth_camera_info_topic: "/StereoNetNode/stereonet_depth/camera_info" # d-robotics（旧）
+
+        # image_camera_info_topic: "/zed/zed_node/left/camera_info" # zed
+        # depth_image_topic: "/zed/zed_node/depth/depth_registered" # zed
+        # depth_camera_info_topic: "/zed/zed_node/depth/camera_info" # zed
+
+        # image_camera_info_topic: "/camera/robot0_rgbd_camera/rgb/camera_info" # simulated
+        # depth_image_topic: "/camera/robot0_rgbd_camera/depth/image_raw" # simulated
+        # depth_camera_info_topic: "/camera/robot0_rgbd_camera/depth/camera_info" # simulated
+    
+    game_control_ip: "127.0.0.1"

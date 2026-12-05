@@ -11,6 +11,9 @@
 
 #include "RoboCupGameControlData.h"
 #include "team_communication_msg.h"
+#include "gc_protocol.h"
+#include <mutex>
+#include <chrono>
 #include "utils/print.h"
 
 
@@ -27,9 +30,13 @@ public:
     
     void initCommunication();
     bool isTeamChanged();
+    void setGameControllerPeer(uint16_t version, const std::string& ip);
+    void updateGameControllerStatus();
 
 private:
     Brain *brain;
+    bool _mujoco_local_only = false;
+    int localTeamPort(int playerId) const;
 
     void initGameControllerUnicast();
     std::thread _gamecontrol_unicast_thread;
@@ -38,7 +45,13 @@ private:
     std::atomic<bool> _unicast_gamecontrol_flag = false;
     int _gc_send_socket = -1;
     sockaddr_in _gcsaddr;
-    HlRoboCupGameControlReturnData gc_return_data;
+    std::mutex _gc_mutex;
+    uint16_t _gc_version = 12;
+    std::string _gc_peer;
+    std::array<uint8_t, 32> _gc_status{};
+    uint8_t _gc_team = 0, _gc_player = 0;
+    bool _gc_status_ready = false;
+    std::chrono::steady_clock::time_point _gc_status_time{};
     static constexpr int BROADCAST_GAME_CONTROL_INTERVAL_MS = 1000;
 
     const char* MULTICAST_ADDR = "239.255.255.250"; // multicast address

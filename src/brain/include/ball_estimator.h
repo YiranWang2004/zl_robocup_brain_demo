@@ -60,7 +60,7 @@ public:
     {
         st_.ageMs = ageMs;
         if (!std::isfinite(ball.posToField.x) || !std::isfinite(ball.posToField.y) ||
-            !(windowS > 1e-3) || ageMs > resetMs)
+            !(windowS > 1e-3) || ageMs < 0.0 || ageMs > resetMs)
         {
             reset();
             st_.ageMs = ageMs; // reset() 会把 ageMs 归零，这里恢复真实球龄
@@ -68,9 +68,8 @@ public:
         }
         if (!detected)
         {
-            // 单帧掉帧（30 Hz 视觉常见）：保留窗口不输出速度，下一帧接着拟合；
-            // 真正的长时间失球由上方的 ageMs > resetMs 清空。
-            st_.valid = false;
+            // 仅短掉帧保留已建立的拟合；外部仍以 300ms 球龄硬门限制使用。
+            st_.valid = st_.valid && fitReady(minSamples);
             return;
         }
 
@@ -82,9 +81,10 @@ public:
         }
 
         // 同一检测帧被多个 tick 读到：只刷新有效性，不重复入样
-        if (hasStamp_ && stampSec <= lastStampSec_)
+        if (hasStamp_ && stampSec < lastStampSec_) { reset(); return; }
+        if (hasStamp_ && stampSec == lastStampSec_)
         {
-            st_.valid = fitReady(minSamples);
+            st_.valid = st_.valid && fitReady(minSamples);
             return;
         }
 

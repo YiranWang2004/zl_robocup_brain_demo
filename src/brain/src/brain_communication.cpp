@@ -17,7 +17,9 @@ BrainCommunication::~BrainCommunication()
     _broadcast_discovery_flag.store(false);
     _receive_discovery_flag.store(false);
     // Send an empty packet to unblock send and receive threads
-    int ret = sendto(_discovery_send_socket, nullptr, 0, 0, (sockaddr *)&local_addr, sizeof(local_addr));
+    int ret = 0;
+    if (_discovery_send_socket >= 0)
+        ret = sendto(_discovery_send_socket, nullptr, 0, 0, (sockaddr *)&local_addr, sizeof(local_addr));
     if (ret < 0){
         RCLCPP_ERROR(brain->get_logger(), "Failed to send empty packet to self to unblock discovery send socket: %s", strerror(errno));
     }
@@ -36,8 +38,33 @@ BrainCommunication::~BrainCommunication()
     clearupCommunicationReceiver();
 }
 
+int BrainCommunication::localTeamPort(int playerId) const
+{
+    // 每队预留 16 个端口，防止相邻队号在同机多实例时端口重叠。
+    return 40000 + 16 * brain->config->get_team_id() + playerId;
+}
+
 void BrainCommunication::initCommunication()
 {
+    _mujoco_local_only = brain->get_parameter("comm.mujoco_local_only").as_bool();
+    if (_mujoco_local_only) {
+        if (!brain->config->get_multi_instance()) {
+            throw std::runtime_error("MuJoCo 本机通信要求 comm.multi_instance=true");
+        }
+        initGameControllerUnicast();
+        _unicast_udp_port = localTeamPort(brain->config->get_player_id());
+        // 本机仿真名单已知，无须向局域网广播发现。消息仍走原队内 UDP 协议。
+        if (brain->config->get_enable_com()) {
+            const int count = brain->get_parameter("game.number_of_players").as_int();
+            for (int id = 1; id <= count; ++id) {
+                if (id != brain->config->get_player_id())
+                    _teammate_addresses[id] = {htonl(INADDR_LOOPBACK), id, brain->get_clock()->now()};
+            }
+            initCommunicationUnicast();
+            initCommunicationReceiver();
+        }
+        return;
+    }
     initGameControllerUnicast();
     
     if (brain->config->get_enable_com())
@@ -69,6 +96,8 @@ void BrainCommunication::initCommunication()
 
 // soccer agent will switch team_id, determine whether the team has changed based on the port and the current teamId
 bool BrainCommunication::isTeamChanged(){
+    if (_mujoco_local_only)
+        return _unicast_udp_port != localTeamPort(brain->config->get_player_id());
     int teamId = brain->config->get_team_id();
     int playerOffset = brain->config->get_multi_instance() ? brain->config->get_player_id() : 0;
     if (teamId != (_discovery_udp_port - 20000) || teamId != (_unicast_udp_port - 30000 - playerOffset)) {
@@ -92,7 +121,7 @@ void BrainCommunication::initGameControllerUnicast()
         throw std::runtime_error(strerror(errno));
         }
         // Configure target address
-        string gamecontrol_ip = brain->config->get_game_control_ip();
+        string gamecontrol_ip = _mujoco_local_only ? "127.0.0.1" : brain->config->get_game_control_ip();
         cout << GREEN_CODE << format("GameControl IP: %s", gamecontrol_ip.c_str())
             << RESET_CODE << endl;
         _gcsaddr.sin_family = AF_INET;
@@ -241,19 +270,54 @@ void BrainCommunication::clearupDiscoveryReceiver()
     }
 }
 
-void BrainCommunication::unicastToGameController() {
-    while (_unicast_gamecontrol_flag.load(std::memory_order_relaxed))
-    {
-        gc_return_data.team = brain->config->get_team_id();
-        gc_return_data.player = brain->config->get_player_id(); // return data id is 1,2,3,4
-        gc_return_data.message = GAMECONTROLLER_RETURN_MSG_ALIVE;
+void BrainCommunication::setGameControllerPeer(uint16_t version, const std::string& ip) {
+    in_addr addr{};
+    if ((version != 12 && version != 20) || inet_pton(AF_INET, ip.c_str(), &addr) != 1) return;
+    std::lock_guard<std::mutex> lock(_gc_mutex);
+    _gc_version = version;
+    _gc_peer = ip;
+}
 
-        int ret = sendto(_gc_send_socket, &gc_return_data, sizeof(gc_return_data), 0, (sockaddr *)&_gcsaddr, sizeof(_gcsaddr));
-        if (ret < 0)
+void BrainCommunication::updateGameControllerStatus() {
+    // 只在有本机新鲜球观测时上报球；队友球和初始化的时间戳不冒充亲眼观测。
+    Brain::LocalBallOdom observation;
+    { std::lock_guard<std::mutex> lock(brain->localBallOdomMutex); observation = brain->localBallOdom; }
+    const bool seen = observation.stampNs != 0 && brain->get_clock()->now().nanoseconds() >= observation.stampNs;
+    const float age = seen ? std::max(0.0, (brain->get_clock()->now().nanoseconds() - observation.stampNs) / 1e9) : -1.f;
+    const auto pose = brain->data->robotPoseToField;
+    const bool fallen = brain->data->recoveryState != RobotRecoveryState::IS_READY;
+    const auto odom = brain->data->robotPoseToOdom;
+    const double dx = observation.x - odom.x, dy = observation.y - odom.y;
+    const double bx = cos(odom.theta) * dx + sin(odom.theta) * dy;
+    const double by = -sin(odom.theta) * dx + cos(odom.theta) * dy;
+    const int team = brain->config->get_team_id(), player = brain->config->get_player_id();
+    const auto status = gc_protocol::status_v4(team, player, fallen, pose.x, pose.y, pose.theta,
+        age, seen ? bx : 0.f, seen ? by : 0.f);
+    std::lock_guard<std::mutex> lock(_gc_mutex);
+    _gc_status = status; _gc_team = team; _gc_player = player;
+    _gc_status_ready = team > 0 && team <= 255 && player > 0 && player <= HL_MAX_NUM_PLAYERS;
+    _gc_status_time = std::chrono::steady_clock::now();
+}
+
+void BrainCommunication::unicastToGameController() {
+    while (_unicast_gamecontrol_flag.load(std::memory_order_relaxed)) {
+        std::array<uint8_t, 32> bytes{};
+        size_t size = 0;
+        sockaddr_in target = _gcsaddr;
         {
-            cout << RED_CODE << format("gc sendto failed: %s", strerror(errno))
-                << RESET_CODE << endl;
+            std::lock_guard<std::mutex> lock(_gc_mutex);
+            // Brain节拍停止后不继续发送旧位姿伪装为实时状态。
+            if (_gc_status_ready && std::chrono::steady_clock::now() - _gc_status_time < std::chrono::seconds(2)) {
+                if (!_gc_peer.empty()) inet_pton(AF_INET, _gc_peer.c_str(), &target.sin_addr);
+                if (_gc_version == 20) { bytes = _gc_status; size = bytes.size(); }
+                else {
+                    const uint8_t legacy[] = {'R','G','r','t',2,_gc_team,_gc_player,2};
+                    std::copy(std::begin(legacy), std::end(legacy), bytes.begin()); size = sizeof(legacy);
+                }
+            }
         }
+        if (size && sendto(_gc_send_socket, bytes.data(), size, 0, (sockaddr *)&target, sizeof(target)) < 0)
+            RCLCPP_WARN(brain->get_logger(), "裁判状态回传失败: %s", strerror(errno));
         this_thread::sleep_for(chrono::milliseconds(BROADCAST_GAME_CONTROL_INTERVAL_MS));
     }
 }
@@ -338,6 +402,7 @@ void BrainCommunication::spinDiscoveryReceiver() {
 }
 
 void BrainCommunication::cleanupExpiredTeammates() {
+    if (_mujoco_local_only) return;  // 已知本机地址不失效；队友活性仍按原消息时间判断。
     std::lock_guard<std::mutex> lock(_teammate_addresses_mutex);    
     for (auto it = _teammate_addresses.begin(); it != _teammate_addresses.end();) {
         auto timeDiff = this->brain->get_clock()->now().nanoseconds() - it->second.lastUpdate.nanoseconds();
@@ -426,7 +491,7 @@ void BrainCommunication::unicastCommunication() {
             _unicast_saddr.sin_addr.s_addr = ip;
             if (brain->config->get_multi_instance()) {
                 // Multi-instance deployment: teammate receives on its own unicast port.
-                _unicast_saddr.sin_port = htons(30000 + brain->config->get_team_id() + it->second.playerId);
+                _unicast_saddr.sin_port = htons(_mujoco_local_only ? localTeamPort(it->second.playerId) : 30000 + brain->config->get_team_id() + it->second.playerId);
             }
             int ret = sendto(_unicast_socket, &msg, sizeof(msg), 0, (sockaddr *)&_unicast_saddr, sizeof(_unicast_saddr));
             if (ret < 0) {
@@ -473,7 +538,7 @@ void BrainCommunication::initCommunicationReceiver() {
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_addr.s_addr = htonl(_mujoco_local_only ? INADDR_LOOPBACK : INADDR_ANY);
         addr.sin_port = htons(_unicast_udp_port);
         
         if (bind(_communication_recv_socket, (sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -505,6 +570,7 @@ void BrainCommunication::spinCommunicationReceiver() {
     while (_receive_communication_flag.load(std::memory_order_relaxed)) {
 
         ssize_t len = recvfrom(_communication_recv_socket, &msg, sizeof(msg), 0, (sockaddr *)&addr, &addr_len);
+        if (!_receive_communication_flag.load(std::memory_order_relaxed)) break;
 
         if (len < 0) {
             cout << RED_CODE << format("receiving UDP message failed: %s", strerror(errno))

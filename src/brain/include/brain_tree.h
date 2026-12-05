@@ -1,4 +1,7 @@
 #pragma once
+#include "assist_motion.h"
+#include "five_team.h"
+#include "search_observation.h"
 
 #include <tuple>
 #include <array>
@@ -10,6 +13,7 @@
 
 #include "types.h"
 #include "split_localization_schedule.h"
+#include "strategy_motion.h"
 
 class Brain;
 
@@ -135,6 +139,7 @@ public:
 
 private:
     Brain *brain;
+    double kickPrepareSince_ = -1.0;
     double lastDeltaDir; 
     rclcpp::Time timeLastTick; 
 };
@@ -148,8 +153,6 @@ public:
     static BT::PortsList providedPorts()
     {
         return {
-            InputPort<double>("chase_threshold", 1.0, "If the distance exceeds this value, execute the chase action"),
-            InputPort<double>("close_threshold", 2.0, "Always leave the blocking position and chase when the ball is closer than this distance, regardless of the defense zone"),
             InputPort<double>("adjust_angle_tolerance", 0.1, "If the angle is less than this value, consider adjust successful"), //
             InputPort<double>("adjust_y_tolerance", 0.1, "If the y-direction offset is less than this value, consider y-direction adjust successful"),  //
             InputPort<string>("decision_in", "", "Used to read the previous decision"),
@@ -166,6 +169,9 @@ public:
 
 private:
     Brain *brain;
+    double lastTick_=-1.0, freshSince_=-1.0, slowSince_=-1.0;
+    double prepareSince_=-1.0, lastKickEnd_=-1.0;
+    bool wasInVisualKick_=false;
 };
 
 
@@ -398,7 +404,6 @@ public:
     
     static rclcpp::Time getLastExitTime() { return _lastExitTime; }
     
-    static bool isMinIntervalSatisfied(double minIntervalMsec);
 
 private:
     Brain *brain;
@@ -508,8 +513,8 @@ public:
     static BT::PortsList providedPorts()
     {
         return {
-            InputPort<double>("dist_tolerance", 0.8, "x tolerance"),
-            InputPort<double>("theta_tolerance", 0.5, "theta tolerance"),
+            InputPort<double>("dist_tolerance", 0.20, "position tolerance"),
+            InputPort<double>("theta_tolerance", 0.15, "theta tolerance"),
             InputPort<double>("vx_limit", 0.8, "vx limit"),
             InputPort<double>("vy_limit", 0.5, "vy limit"),
         };
@@ -519,8 +524,33 @@ public:
 
 private:
     Brain *brain;
+    strategy_motion::Arrival arrival_;
+    strategy_motion::BlockedScan blockedScan_;
+    int lockedRank_ = -1, candidateRank_ = -1, bypassSide_ = 0;
+    double lastTickSec_ = -1.0, candidateSince_ = -1.0;
+    double routeTime_ = -1.0;
+    strategy_motion::Route cachedRoute_;
+    std::vector<std::pair<strategy_motion::Disc,double>> readyObstacleMemory_;
+    std::string previousRole_, previousGc_;
 };
 
+// 丢球时头部与身体分时扫描；长期无球再移向本队分区搜索点。
+class SmartFindBall : public StatefulActionNode
+{
+public:
+    SmartFindBall(const std::string &name, const NodeConfig &config, Brain *_brain)
+        : StatefulActionNode(name, config), brain(_brain) {}
+    static BT::PortsList providedPorts() { return {}; }
+    NodeStatus onStart() override;
+    NodeStatus onRunning() override;
+    void onHalted() override;
+private:
+    Brain *brain;
+    double startSec_ = 0.0, lastTheta_ = 0.0, accumulatedYaw_ = 0.0;
+    double lastSearchSec_ = 0.0, travelStartSec_ = -1.0;
+    int direction_ = 1, bypassSide_ = 0;
+    search_observation::Controller searchScan_;
+};
 
 class GoToGoalBlockingPosition : public SyncActionNode
 {
@@ -542,22 +572,15 @@ public:
 
 private:
     Brain *brain;
-    // 门将站位目标缓存（2026-11-16）：球位超过 strategy.gk_ball_stale_ms 没有新检测时
-    // 不再用旧球位重算目标（1.2 s 记忆期会把门将一路拽向旧位置），冻结最后一次目标原地守门。
-    // 每个 XML 实例各自一份，避免三个 _while 分支共享状态。
+    // 无球时目标缓慢回中，可信射门目标立即更新；所有守门分支共用本节点实例。
     bool hasLastTarget_ = false;
     double lastTargetX_ = 0.0;
     double lastTargetY_ = 0.0;
     // 上一拍目标时间：目标点速率限幅（抗定位跳变）的 dt 基准
     rclcpp::Time lastTargetTime_{0, 0, RCL_ROS_TIME};
-    // 定位跳变门（2026-11-17）：odom→field 跳变会让“机体系目标误差”单拍突变，
-    // 直接变成反向速度。这里缓存上一拍的误差/指令，突变时沿用旧指令。
+    // 只检测 odom→field 的变化，避免把滚动球的目标变化误当定位跳变。
     bool hasLastCmd_ = false;
-    double lastErrX_ = 0.0;
-    double lastErrY_ = 0.0;
-    double lastCmdVx_ = 0.0;
-    double lastCmdVy_ = 0.0;
-    double lastCmdVtheta_ = 0.0;
+    Pose2D lastOdomToField_{};
     bool jumping_ = false;
     rclcpp::Time jumpStart_{0, 0, RCL_ROS_TIME};
     // 上拍指令时间：间隔过大（节点刚被重新激活/长时间未 tick）时不做跳变判断，
@@ -585,6 +608,8 @@ public:
     BT::NodeStatus tick() override;
 
 private:
+    assist_motion::State fastReturnState_;
+    five_team::RouteState fiveRoute_;
     Brain *brain;
 };
 

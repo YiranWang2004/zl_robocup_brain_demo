@@ -71,6 +71,8 @@ void Locator::init(FieldDimensions fd, int minMarkerCntParam, double residualTol
 
 void Locator::calcFieldMarkers(FieldDimensions fd)
 {
+    fd = fd.lineCenters();
+    fieldMarkers.clear();
     
     fieldMarkers.push_back(FieldMarker{'X', 0.0, -fd.circleRadius, 0.0});
     fieldMarkers.push_back(FieldMarker{'X', 0.0, fd.circleRadius, 0.0});
@@ -826,7 +828,7 @@ NodeStatus SelfLocate2X::tick()
     }
 
     double yDist = fabs(p0.posToField.y - p1.posToField.y);
-    double mapYDist = brain->config->fieldDimensions.circleRadius * 2.0;
+    double mapYDist = brain->config->fieldDimensions.lineCenters().circleRadius * 2.0;
     if (fabs(yDist - mapYDist) > 0.5) { 
         RCLCPP_INFO(
             brain->get_logger(),
@@ -900,7 +902,7 @@ NodeStatus SelfLocate2T::tick()
     auto markers = brain->data->getMarkingsByType({"TCross"});
     GameObject m1, m2;
     bool found = false;
-    auto fd = brain->config->fieldDimensions;
+    auto fd = brain->config->fieldDimensions.lineCenters();
     for (int i = 0; i < markers.size(); i++) {
         m1 = markers[i];
         
@@ -1019,7 +1021,7 @@ NodeStatus SelfLocateLT::tick()
 
     GameObject t, l;
     bool found = false;
-    auto fd = brain->config->fieldDimensions;
+    auto fd = brain->config->fieldDimensions.lineCenters();
     for (int i = 0; i < tMarkers.size(); i++) {
         t = tMarkers[i];
         
@@ -1137,7 +1139,7 @@ NodeStatus SelfLocatePT::tick()
     
     GameObject p, t;
     bool found = false;
-    auto fd = brain->config->fieldDimensions;
+    auto fd = brain->config->fieldDimensions.lineCenters();
     for (int i = 0; i < posts.size(); i++) {
         p = posts[i];
         if (p.range > maxDist) continue;
@@ -1295,7 +1297,7 @@ NodeStatus SelfLocateBorder::tick()
 
     double dx = 0; 
     double dy = 0; 
-    auto fd = brain->config->fieldDimensions;
+    auto fd = brain->config->fieldDimensions.lineCenters();
     if (touchLineFound) {
        double y_m = touchLine.side == LineSide::Left ? fd.width / 2.0 : - fd.width / 2.0;
        double perpDist = pointPerpDistToLine(

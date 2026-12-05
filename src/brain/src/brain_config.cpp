@@ -282,7 +282,7 @@ int BrainConfig::get_depth_sample_step() {
 }
 
 double BrainConfig::get_obstacle_min_height() {
-    return static_cast<rclcpp::Node*>(brain)->get_parameter_or("obstacle_avoidance.obstacle_min_height", 0.05);
+    return static_cast<rclcpp::Node*>(brain)->get_parameter_or("obstacle_avoidance.obstacle_min_height", 0.53);
 }
 
 double BrainConfig::get_grid_size() {
@@ -314,7 +314,7 @@ double BrainConfig::get_ball_exclusion_height() {
 }
 
 double BrainConfig::get_occupancy_threshold() {
-    return static_cast<rclcpp::Node*>(brain)->get_parameter_or("obstacle_avoidance.occupancy_threshold", 3.0);
+    return static_cast<rclcpp::Node*>(brain)->get_parameter_or("obstacle_avoidance.occupancy_threshold", 15.0);
 }
 
 bool BrainConfig::get_enable_obstacle_avoidance() {
@@ -454,7 +454,7 @@ string BrainConfig::get_depth_camera_info_topic() {
 }
 
 void BrainConfig::calcMapLines() {
-    auto fd = fieldDimensions;
+    auto fd = fieldDimensions.lineCenters();
     mapLines.clear();
     
     FieldLine oppoGoalLine;
@@ -595,7 +595,7 @@ void BrainConfig::calcMapLines() {
 }
 
 void BrainConfig::calcMapMarkings() {
-    auto fd = fieldDimensions;
+    auto fd = fieldDimensions.lineCenters();
     mapMarkings.clear();
 
     vector<string> halves = {"S", "O"};
@@ -678,8 +678,15 @@ void BrainConfig::handle()
 {
 
 
-    // fieldType [adult_size, kid_size]
-    if (get_field_type() == "adult_size")
+    if (get_field_type() == "rcap_large")
+    {
+        fieldDimensions = FD_RCAP_LARGE;
+    }
+    else if (get_field_type() == "demo_15_7x10")
+    {
+        fieldDimensions = FD_DEMO_15_7X10;
+    }
+    else if (get_field_type() == "adult_size")
     {
         fieldDimensions = FD_ADULTSIZE;
     }
@@ -693,7 +700,7 @@ void BrainConfig::handle()
     }
     else
     {
-        throw invalid_argument("[Error] fieldType must be one of [adult_size, kid_size, robo_league]. Got: " + get_field_type());
+        throw invalid_argument("[Error] fieldType must be one of [rcap_large, demo_15_7x10, adult_size, kid_size, robo_league]. Got: " + get_field_type());
     }
     calcMapLines();
     calcMapMarkings();

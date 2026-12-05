@@ -51,7 +51,7 @@ private:
   Brain * brain_;
 
   // ---- 场地几何（Brain 场地系：+x 指向对方球门）----
-  double goal_line_x_ = 7.0;
+  double goal_line_x_ = 0.0;
   double goal_line_y_ = 0.0;
   double attack_sign_ = 1.0;
   double goal_z_ = -0.68;
