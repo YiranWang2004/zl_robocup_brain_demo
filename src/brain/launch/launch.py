@@ -30,7 +30,7 @@ def handle_configuration(context, *args, **kwargs):
         else:
             print(f'[brain launch] 跳过不存在的配置层: {layer}')
 
-    # robocup_sim：可选仿真画像（GT 开关、multi_instance、kick_targets/ball_fwd 关闭等）。
+    # robocup_sim：可选仿真画像（GT 开关、kick_targets/ball_fwd 关闭等）。
     # 默认空 = 行为与历史完全一致；实机禁止与 real_robot:=true 同时使用。
     sim_profile = context.perform_substitution(LaunchConfiguration('sim_profile')).strip()
     real_robot_mode = context.perform_substitution(

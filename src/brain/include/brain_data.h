@@ -26,8 +26,8 @@ public:
     int score = 0;
     int oppoScore = 0;
     int secsRemaining = 0;  // Remaining match time (seconds)
-    int penalty[HL_MAX_NUM_PLAYERS]; 
-    int oppoPenalty[HL_MAX_NUM_PLAYERS]; 
+    int penalty[MAX_NUM_PLAYERS];
+    int oppoPenalty[MAX_NUM_PLAYERS];
     bool isKickingOff = false; 
     rclcpp::Time kickoffStartTime; 
     bool isFreekickKickingOff = false; 
@@ -112,7 +112,7 @@ public:
     bool isDirectShoot = false; 
 
 
-    TMStatus tmStatus[HL_MAX_NUM_PLAYERS]; 
+    TMStatus tmStatus[MAX_NUM_PLAYERS];
     int tmCmdId = 0; 
     rclcpp::Time tmLastCmdChangeTime; 
     int tmMyCmd = 0; 
@@ -131,9 +131,8 @@ public:
     rclcpp::Time discoveryMsgTime;
     int sendId = 0;
     rclcpp::Time sendTime;
-    int receiveId[HL_MAX_NUM_PLAYERS];
-    rclcpp::Time receiveTime[HL_MAX_NUM_PLAYERS]; 
-    string tmIP;
+    int receiveId[MAX_NUM_PLAYERS];
+    rclcpp::Time receiveTime[MAX_NUM_PLAYERS];
     
 
     RobotRecoveryState recoveryState = RobotRecoveryState::IS_READY;

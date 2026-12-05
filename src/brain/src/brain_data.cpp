@@ -1,9 +1,11 @@
+#include "game_controller_v20.h"
 #include "brain_data.h"
 #include "utils/math.h"
 
 BrainData::BrainData()
 {
-    std::fill(std::begin(penalty), std::end(penalty), SUBSTITUTE);
+    std::fill(std::begin(penalty), std::end(penalty), gc20::substitute);
+    std::fill(std::begin(oppoPenalty), std::end(oppoPenalty), gc20::substitute);
 }
 
 vector<GameObject> BrainData::getMarkingsByType(set<string> types) {

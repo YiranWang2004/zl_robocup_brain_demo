@@ -272,9 +272,6 @@ bool BrainConfig::get_enable_com() {
     return static_cast<rclcpp::Node*>(brain)->get_parameter_or("enable_com", false);
 }
 
-bool BrainConfig::get_multi_instance() {
-    return static_cast<rclcpp::Node*>(brain)->get_parameter_or("comm.multi_instance", false);
-}
 
 
 int BrainConfig::get_depth_sample_step() {
@@ -734,6 +731,5 @@ void BrainConfig::print(ostream &os)
     os << "----------------------------------------" << endl;
     os << "Communication:" << endl;
     os << "    enableCom = " << get_enable_com() << endl;
-    os << "    multiInstance = " << get_multi_instance() << endl;
     os << "----------------------------------------" << endl;
 }

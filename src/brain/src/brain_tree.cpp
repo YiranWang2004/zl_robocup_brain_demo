@@ -159,6 +159,10 @@ void BrainTree::initEntry()
     setEntry<bool>("gc_is_kickoff_side", false);
     setEntry<bool>("gc_is_sub_state_kickoff_side", false);
     setEntry<bool>("gc_is_under_penalty", false);
+    setEntry<bool>("gc_play_stopped", false);
+    setEntry<int>("gc_set_play", 0);
+    setEntry<bool>("penalty_kick_active", false);
+    setEntry<bool>("penalty_kick_defending", false);
 
     setEntry<bool>("need_check_behind", false);
 
@@ -992,7 +996,7 @@ NodeStatus Assist::tick() {
     bool isSecondary = false; 
     bool has2Assists = false;
     int selfIdx = brain->config->get_player_id() - 1;
-    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue; 
 
         auto tmStatus = brain->data->tmStatus[i];
@@ -1019,7 +1023,7 @@ NodeStatus Assist::tick() {
         // 门将状态仲裁（2026-11-16）：门将在禁区里贴球时门前已有人，前锋不再穿过去“补位”
         bool gkAlive = false, gkHandling = false;
         double gkX = 0.0, gkY = 0.0, gkBall = 1e9;
-        for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
             if (i == selfIdx) continue;
             auto &tm = brain->data->tmStatus[i];
             if (tm.role != "goal_keeper" || !tm.isAlive) continue;
@@ -1036,7 +1040,7 @@ NodeStatus Assist::tick() {
         // 但 player_id 更小时让位——死区按 id 裁决，保证两机算出同一结果（恰有一台去门前）。
         bool goFront = true;
         double myGoalDist = norm(robotPose.x + fd.length / 2.0, robotPose.y);
-        for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
             if (i == selfIdx) continue;
             auto &tm = brain->data->tmStatus[i];
             if (tm.role != "striker" || !tm.isAlive) continue;
@@ -1123,7 +1127,7 @@ NodeStatus Assist::tick() {
         const double headingF = atan2(targetPose.y - robotPose.y, targetPose.x - robotPose.x);
         const double ch = cos(headingF), sh = sin(headingF);
         double nearAlong = 1e9, nearLateral = 0.0;
-        for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
             if (i == selfIdx) continue;
             auto &tm = brain->data->tmStatus[i];
             if (!tm.isAlive || brain->msecsSince(tm.timeLastCom) > 1000) continue;
@@ -1733,7 +1737,7 @@ NodeStatus StrikerDecide::tick() {
         // GK 管辖区：先与 GK 做球权仲裁——读其通信球距，若 GK 明显更近（近 0.3m 以上）则让 GK 清球；
         // 否则已贴身可踢则顺路清球，不然让位退中场接应（不进 chase、不与 GK 抢球）
         bool gkOnBall = false;
-        for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
             if (i == brain->config->get_player_id() - 1) continue;
             auto &tm = brain->data->tmStatus[i];
             if (tm.role != "goal_keeper" || !tm.isAlive || !tm.ballDetected) continue;
@@ -1883,7 +1887,7 @@ NodeStatus GoalieDecide::tick()
     // 前锋“贴身清球”阈值是自身 ball.range<1.0（StrikerDecide GK 区分支），这里留 0.2m 通信
     // 滞后余量；前锋在处理球（<1.2m）时 GK 让位守门，只有明显更近（0.3m 以上）才接手清球。
     double strikerBallRange = 1e9;
-    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
         if (i == brain->config->get_player_id() - 1) continue;
         auto &tm = brain->data->tmStatus[i];
         if (tm.role != "striker" || !tm.isAlive || !tm.ballDetected) continue;

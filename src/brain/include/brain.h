@@ -366,6 +366,7 @@ public:
     void agentCommandCallback(const std_msgs::msg::String::SharedPtr msg);
 
 private:
+    int last_game_phase_ = -1;
     void loadConfig();
 
     void updateBallMemory();
@@ -377,7 +378,6 @@ private:
 
     void updateObstacleMemory();
 
-    void updateKickoffMemory();
 
     void updateMemory();
 
@@ -420,7 +420,6 @@ private:
 
 
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joySubscription;
-    rclcpp::Subscription<game_controller_interface::msg::GameControlData>::SharedPtr gameControlSubscription;
     rclcpp::Subscription<vision_interface::msg::Detections>::SharedPtr detectionsSubscription;
     rclcpp::Subscription<vision_interface::msg::LineSegments>::SharedPtr subFieldLine;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr imageCameraInfoSubscription;
@@ -502,6 +501,5 @@ private:
     // ----- agent related -----
     // In agent mode, subscribe to parameter changes and handle callbacks
     std::shared_ptr<rclcpp::ParameterEventHandler> param_subscriber_;
-    std::shared_ptr<rclcpp::ParameterCallbackHandle> team_id_handle_;
     std::shared_ptr<rclcpp::ParameterCallbackHandle> player_role_handle_;
 };

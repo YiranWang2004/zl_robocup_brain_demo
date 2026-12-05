@@ -238,6 +238,10 @@ void ZlIo::requestDamp()
 void ZlIo::stopMotion()
 {
   std::lock_guard<std::mutex> lk(mtx_);
+  if (kick_rl_active_) {
+    sendKickIntent("model", "switch_model", "z01_pa_walk");
+    finishKickMode("裁判要求停止运动");
+  }
   geometry_msgs::msg::Twist zero;
   cmd_vel_pub_->publish(zero);
 }
@@ -283,6 +287,12 @@ void ZlIo::tick()
 void ZlIo::stepSequencer()
 {
   if (seq_target_ == SeqTarget::None) {
+    return;
+  }
+  if (seq_target_ == SeqTarget::Walk &&
+      (brain_->tree->getEntry<bool>("gc_play_stopped") ||
+       brain_->tree->getEntry<bool>("gc_is_under_penalty"))) {
+    seq_target_ = SeqTarget::None;
     return;
   }
   if (nowSec() - last_intent_time_sec_ < intent_interval_sec_) {

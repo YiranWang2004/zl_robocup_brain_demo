@@ -15,9 +15,14 @@
 brain_node:
   ros__parameters:
     # 裁判机 GameController 回传地址（UDP 3939）。
-    # 127.0.0.1 表示只接收本机发布的 /soccer/game_controller；
-    # 现场使用裁判机单播时改为裁判机实际 IP，并建议给裁判机做 DHCP 保留。
+    # 现场改为裁判机实际 IP。Brain 自己监听 UDP 3838，使用前退出占用该端口的旧裁判接收节点。
+    # game_control_port: 3838
     game_control_ip: "127.0.0.1"
+
+    # 本队机器人所在网段的 IPv4 广播地址。例如 192.168.1.0/24 使用 .255。
+    # 同一队的所有机器人填写同一地址，端口固定为 10000 + game.team_id。
+    team_communication:
+      broadcast_ip: "192.168.1.255"
 
     # 仿真/联调：若不由仿真器注入真值球，可打开该开关。
     # ground_truth:

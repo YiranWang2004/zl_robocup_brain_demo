@@ -172,6 +172,11 @@ int RobotClient::RLVisionKick(bool start)
         // 回合结束由 rl_manager 的 active_model 回切自动处理，无需显式退出。
         return 0;
     }
+    if (brain->tree->getEntry<bool>("gc_play_stopped") ||
+        brain->tree->getEntry<bool>("gc_is_under_penalty") ||
+        (brain->tree->getEntry<string>("gc_game_sub_state_type") == "FREE_KICK" &&
+         !brain->tree->getEntry<bool>("gc_is_sub_state_kickoff_side")))
+        return -1;
     if (!zl->odometryAllowsMotion())
     {
         RCLCPP_WARN_THROTTLE(brain->get_logger(), *brain->get_clock(), 1000,
@@ -209,6 +214,14 @@ int RobotClient::waveHand(bool doWaveHand)
 int RobotClient::setVelocity(double x, double y, double theta, double vyLimitOverride,
                            double accelVyOverride)
 {
+    if (brain->tree->getEntry<bool>("gc_play_stopped") ||
+        brain->tree->getEntry<bool>("gc_is_under_penalty")) {
+        _vx = _vy = _vtheta = 0.0;
+        _lastCmdTime = brain->now();
+        zl->stopMotion();
+        return 0;
+    }
+
     // 非有限速度按 0 处理后继续下发：既不把 null 送进链路，也避免沿用上一帧的危险速度。
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(theta))
     {

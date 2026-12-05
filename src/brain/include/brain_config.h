@@ -100,7 +100,6 @@ public:
 
 
     bool get_enable_com();
-    bool get_multi_instance();
 
     string get_tree_file_path();
 

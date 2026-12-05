@@ -34,8 +34,8 @@ timeout 5 ros2 launch brain launch.py disable_com:=true
 
 ```
                          ┌──────────────────────────────┐
- GameController ──UDP──> │                              │
- /soccer/game_controller │           brain_node         │──> /cmd_vel
+ GameController ──3838─> │                              │──> /soccer/game_controller
+                         │           brain_node         │──> /cmd_vel
                          │  behavior tree @ 100 Hz      │──> /robot/input/intent
  /soccer/detection   ───>│  localization / strategy     │──> /robot/external/head_control
  /soccer/ball        ───>│  obstacle avoidance          │──> /soccer/robot_pose
@@ -54,9 +54,10 @@ timeout 5 ros2 launch brain launch.py disable_com:=true
   输出速度、意图、头部控制和调试可视化。
 - **vision**：订阅图像/深度/相机内参和 `/robot/head_to_base` 头姿，输出球、检测框和
   场地线；模型推理后端在编译期二选一（TensorRT 或 ONNX Runtime）。
-- **队内通信**：UDP 发现端口 `20000 + team_id`，单播端口
-  `30000 + team_id + player_id`（`comm.multi_instance: true` 时每人独立端口）。
-- **裁判通信**：UDP 3939 回传，目标地址由 `game_control_ip` 指定。
+- **队内通信**：所有队员在 UDP `10000 + team_id` 收发。实机在
+  `src/brain/config/config_local.yaml` 填写 `team_communication.broadcast_ip`
+  为队伍网段的 IPv4 广播地址。同一队填写相同的队号与广播地址。仿真使用 `127.255.255.255`。
+- **裁判通信**：Brain 直接监听 UDP 3838 的 GameController v20 `RGme`，并向 `game_control_ip` 的 UDP 3939 回传 v4 `RGrt`。接收端口可用 `game_control_port` 覆盖。升级时一起重新构建 `game_controller_interface` 和 `brain`，并退出原先监听 3838 的旧裁判接收节点。
 
 ---
 
@@ -343,6 +344,7 @@ cp src/vision/config/vision_local.yaml.example src/vision/config/vision_local.ya
 | 视觉踢球触发距离/角度 | `config.yaml` / `config_local.yaml` 的 `RLVisionKick.*` |
 | 球记忆时间、队友球位共享 | `config.yaml` 的 `strategy.*` |
 | 裁判机 IP | `config_local.yaml` 的 `game_control_ip` |
+| 裁判接收端口 | `game_control_port`，默认 UDP 3838 |
 | 相机话题、内外参、模型路径 | `vision.yaml` 或 `vision_local.yaml` |
 | 行为树结构 | `src/brain/behavior_trees/game.xml` 与 `subtrees/` |
 
@@ -361,7 +363,7 @@ ros2 param dump /brain_node
 
 | 话题 | 类型 | 说明 |
 |---|---|---|
-| `/soccer/game_controller` | `game_controller_interface/GameControlData` | 裁判盒状态 |
+| `/soccer/game_controller` | `game_controller_interface/GameControlData` | Brain 发布的 v20 裁判状态 |
 | `/soccer/detection` | `vision_interface/Detections` | 视觉检测 |
 | `/soccer/ball` | `vision_interface/Ball` | 视觉球位 |
 | `/soccer/line_segments` | `vision_interface/LineSegments` | 场地线 |

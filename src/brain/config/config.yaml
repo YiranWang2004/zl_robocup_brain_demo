@@ -322,12 +322,9 @@ brain_node:
       trace_interval_sec: 0.1
 
     enable_com: true
-
-      # 队内通信画像（原先只在 config_local.yaml，某台机漏同步会静默回落 false，多机通信
-      # 退化成单实例且无报错）。true = 队友表按 playerId 建键、每人独立单播端口
-      # （30000+teamId+playerId）；单机同跑多台 brain 必须，真机分机部署同样兼容。
-    comm:
-      multi_instance: true
+    team_communication:
+      # 局域网 UDP 广播，所有队员监听 10000 + game.team_id。
+      broadcast_ip: "255.255.255.255"
 
     recovery:
       retry_max_count: 2
@@ -362,4 +359,5 @@ brain_node:
         # depth_image_topic: "/camera/robot0_rgbd_camera/depth/image_raw" # simulated
         # depth_camera_info_topic: "/camera/robot0_rgbd_camera/depth/camera_info" # simulated
     
+    game_control_port: 3838
     game_control_ip: "127.0.0.1"
