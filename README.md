@@ -88,7 +88,7 @@ src/interface/
 
 third_party/
   zl_interfaces/src/          # robot_interfaces / yesense_interface 冻结快照
-  onnxruntime/                # x86_64 / aarch64 ONNX Runtime 1.23.2 离线包
+  onnxruntime/                # ONNX Runtime C++ 库安装脚本
 
 scripts/
   start_brain.sh              # brain 前台启动包装
@@ -140,7 +140,7 @@ sudo apt install -y \
 ### 4.1 x86_64 / 仿真（NO_CUDA + ONNX Runtime）
 
 ```bash
-# 首次：把随包的 ONNX Runtime 安装到 /usr/local（需要 sudo）
+# 首次：下载并校验 ONNX Runtime 1.23.2，安装到 /usr/local（需要 sudo）
 ./third_party/onnxruntime/install_onnxruntime.sh
 
 ./build_no_cuda.sh
@@ -151,7 +151,20 @@ source install/setup.bash
 > 运行 vision 时需要自行提供 `.onnx` 文件并通过 launch 参数指定（见 5.2）。
 > 只运行 brain 时不需要 ONNX 模型。
 
+安装包缓存在 `.local/deps/onnxruntime/`。离线时可把对应架构的 1.23.2 安装包放入该目录，再运行同一个安装脚本。
+
 ### 4.2 aarch64 / 实机（CUDA + TensorRT）
+
+在全新工作区构建视觉标定节点时，需要 Ceres 2.1 或以上版本和 Munkres C++ 头文件。
+Ubuntu 24.04 可通过 `sudo apt install libceres-dev` 安装；Ubuntu 22.04 使用独立安装的 Ceres 或原 ARM64 2.2.0 安装包。
+
+```bash
+mkdir -p .local/deps
+git clone https://github.com/Gluttton/munkres-cpp.git .local/deps/munkres-cpp
+git -C .local/deps/munkres-cpp checkout f85454f5427432598e3413c6e60ff5e0dc91fdd2
+```
+
+已有匹配 JetPack 的 ARM64 Ceres 安装可用 `Ceres_DIR` 指定，也可将原安装包的 `include/` 和 `lib/` 放在 `.local/deps/vision/`。Munkres 头文件可以通过 `MUNKRES_INCLUDE_DIR` 指定。
 
 ```bash
 ./build.sh
@@ -506,9 +519,7 @@ engine 与 TensorRT/CUDA/GPU 版本绑定。换 JetPack 或换机器后需重新
   `.onnx` 文件。
 - **示例标定值不可直接用于新机器人。** `vision.yaml` 的相机内外参来自一台实机，
   必须重新标定。
-- **仓库包含较大的二进制文件**（两个 engine 约 50 MB、ONNX Runtime 离线包约 15 MB、
-  Ceres 库约 23 MB）。发布到有单文件/仓库体积限制的平台时，可考虑 Git LFS 或将
-  大文件放到 Release 资产。
+- **视觉模型的 TensorRT engine 约占 50 MB。** 发布到有单文件或仓库体积限制的平台时，可考虑 Git LFS 或 Release 资产。
 - **第三方消息包的许可证信息不完整。** `third_party/zl_interfaces` 的
   `package.xml` 仍为 `TODO`，公开分发前请补全。
 - **模型权重的再分发许可需自行确认。** 见 `src/vision/model/README.md`。
@@ -522,9 +533,9 @@ engine 与 TensorRT/CUDA/GPU 版本绑定。换 JetPack 或换机器后需重新
 
 | 组件 | 位置 | 许可证 |
 |---|---|---|
-| ONNX Runtime | `third_party/onnxruntime/` | MIT |
-| Ceres Solver（含二进制） | `src/vision/thirdparty/` | BSD-3-Clause |
-| GoogleTest | `src/vision/thirdparty/googletest/` | BSD-3-Clause |
+| ONNX Runtime | 系统安装或 `.local/deps/onnxruntime/` | MIT |
+| Ceres Solver | 系统安装或 `.local/deps/vision/` | BSD-3-Clause |
+| Munkres C++ | `.local/deps/munkres-cpp/` | GPL-2.0-or-later |
 | zl_interfaces | `third_party/zl_interfaces/` | 待补充（`package.xml` 仍为 TODO） |
 | 感知模型权重 / engine | `src/vision/model/` | 需自行确认再分发权限 |
 
