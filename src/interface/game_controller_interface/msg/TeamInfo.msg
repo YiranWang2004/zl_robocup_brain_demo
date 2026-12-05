@@ -9,3 +9,7 @@ uint8 coach_sequence        # sequence number of the coach's message
 uint8[] coach_message       # the coach's message to the team (length=253)
 RobotInfo coach
 RobotInfo[] players         # the team's players (length=11)
+
+# HSL v20扩展
+uint8 goalkeeper_colour
+uint16 message_budget

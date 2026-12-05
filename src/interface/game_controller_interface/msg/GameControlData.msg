@@ -15,3 +15,11 @@ uint16 drop_in_time           # number of seconds passed since the last drop in.
 uint16 secs_remaining        # estimate of number of seconds remaining in the half
 uint16 secondary_time        # number of seconds shown as secondary time (remaining ready, until free ball, etc)
 TeamInfo[2] teams
+
+# HSL v20扩展；原有字段保留，旧HL v12发布者默认填零。
+string source_ip
+bool stopped
+uint8 game_phase
+uint8 set_play
+int16 signed_secs_remaining
+int16 signed_secondary_time
