@@ -2,6 +2,7 @@
 
 #include "brain.h"
 #include "robot_client.h"
+#include "motion_safety.h"
 #include "utils/math.h"
 #include "utils/print.h"
 #include "utils/misc.h"
@@ -34,6 +35,9 @@ void RobotClient::init(const std::string & robot_name)
 
 void RobotClient::tick()
 {
+    const auto permission = matchMotionPermission();
+    if (!permission.kick && zl->kickActive()) zl->abortVisualKick("裁判状态不再允许踢球");
+    if (!permission.move) setVelocity(0.0, 0.0, 0.0);
     zl->tick();
 
     // 真实球门位姿合成（原 goal_pose_synth）：用 Brain 场地系位姿 + IMU 姿态，50Hz 输出。
@@ -41,6 +45,19 @@ void RobotClient::tick()
         brain->data->robotPoseToField.x, brain->data->robotPoseToField.y,
         brain->data->robotPoseToField.theta, zl->lastOdomSec(), zl->navSnapshot(),
         brain->now().seconds());
+}
+
+match_motion::Permission RobotClient::matchMotionPermission() const
+{
+    const bool managed = match_motion::managed(brain->config->get_tree_file_path(),
+        brain->get_parameter(GAME_AGENT_MODE_PARAM).as_bool());
+    if (!managed) return {true, true, true};
+    if (!brain->tree) return {false, false, false};
+    return match_motion::evaluate(true,
+        brain->tree->getEntry<std::string>("gc_game_state"),
+        brain->tree->getEntry<std::string>("gc_game_sub_state_type"),
+        brain->tree->getEntry<std::string>("gc_game_sub_state"),
+        brain->tree->getEntry<bool>("gc_is_under_penalty"));
 }
 
 bool RobotClient::kickTargetsActive() const
@@ -77,6 +94,14 @@ int RobotClient::requestHead(HeadSource src, double pitch, double yaw, double mi
     req.stamp = brain->get_clock()->now();
     req.minHoldMs = minHoldMs;
     return 0;
+}
+
+void RobotClient::releaseHead(HeadSource src)
+{
+    const int idx=static_cast<int>(src);
+    if (idx<=0 || idx>=kHeadSourceCount) return;
+    _headReq[idx].valid=false;
+    if (_headOwner==idx) { _headOwner=0; _headOwnerMinHoldMs=0.; }
 }
 
 void RobotClient::flushHead()
@@ -160,6 +185,7 @@ void RobotClient::flushHead()
 
 int RobotClient::standUp()
 {
+    if (!matchMotionPermission().recover) return -1;
     // zl 侧无独立 "getup"：起身/恢复统一走行走序列（damp -> reinit -> ready -> walk）。
     zl->requestWalk();
     return 0;
@@ -172,10 +198,19 @@ int RobotClient::RLVisionKick(bool start)
         // 回合结束由 rl_manager 的 active_model 回切自动处理，无需显式退出。
         return 0;
     }
-    if (!zl->odometryAllowsMotion())
+    if (!matchMotionPermission().kick) {
+        brain->log->warn("kick", "当前裁判状态不允许踢球，拒绝新回合");
+        return -1;
+    }
+    if (zl->kickSnapshot().return_pending) {
+        brain->log->warn("kick", "上次中断尚未确认行走模型回切，不接受新踢球请求");
+        return -1;
+    }
+    double kickMotionScale = 1.0;
+    if (!zl->odometryAllowsMotion(&kickMotionScale) || kickMotionScale < 0.99)
     {
         RCLCPP_WARN_THROTTLE(brain->get_logger(), *brain->get_clock(), 1000,
-                             "consistent 里程计未就绪或超时，暂不启动踢球");
+                             "consistent 里程计未就绪、超时或处于重置宽限期，暂不启动踢球");
         return -1;
     }
     zl->startVisualKick();
@@ -206,6 +241,76 @@ int RobotClient::waveHand(bool doWaveHand)
     return 0;
 }
 
+void RobotClient::applyMotionSafety(double &vx, double &vy, double vyCap)
+{
+    // 基础接近速度保护独立于 Chase/Assist 的主动绕行开关，所有行走行为共同经过。
+    // 这里只使用有效观测，不把无深度/队友失联解释成已证明无障碍。
+    if (!brain->get_parameter_or<bool>("motion_safety.enabled", true)) return;
+    const double deceleration = brain->get_parameter_or<double>("motion_safety.deceleration", 2.5);
+    const double reaction = brain->get_parameter_or<double>("motion_safety.reaction_s", 0.25);
+    const double peerAge = brain->get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0);
+    const double peerMargin = brain->get_parameter_or<double>("motion_safety.teammate_min_separation", 0.85);
+    std::vector<motion_safety::Limit> limits;
+    size_t peers = 0, robots = 0, cells = 0;
+
+    const auto pose = brain->data->robotPoseToField;
+    const bool fieldValid = brain->tree->getEntry<bool>("odom_calibrated") &&
+        std::isfinite(pose.x) && std::isfinite(pose.y) && std::isfinite(pose.theta);
+    if (fieldValid) {
+        const int selfIdx = brain->config->get_player_id() - 1;
+        for (int i = 0; i < HL_MAX_NUM_PLAYERS; ++i) {
+            const auto &peer = brain->data->tmStatus[i];
+            if (i == selfIdx || !peer.isAlive ||
+                !motion_safety::recent(brain->msecsSince(peer.timeLastCom), peerAge) ||
+                !std::isfinite(peer.robotPoseToField.x) || !std::isfinite(peer.robotPoseToField.y)) continue;
+            const auto relative = motion_safety::fieldVectorToBody(
+                {peer.robotPoseToField.x - pose.x, peer.robotPoseToField.y - pose.y}, pose.theta);
+            motion_safety::addObstacle(limits, relative, peerMargin, deceleration,
+                reaction + brain->msecsSince(peer.timeLastCom) / 1000.0, 0.5);
+            ++peers;
+        }
+    }
+    // 视觉机器人检测不依赖队伍广播/深度图，不分队友与对手；局部坐标也不要求已完成场地定位。
+    if (brain->get_parameter_or<bool>("motion_safety.robot_guard_enabled", true)) {
+        const double confidence = brain->get_parameter_or<double>("motion_safety.robot_confidence_threshold", 50.0);
+        for (const auto &robot : brain->data->getRobots()) {
+            const double age = brain->msecsSince(robot.timePoint);
+            if (!std::isfinite(robot.confidence) || robot.confidence < confidence ||
+                !motion_safety::recent(age, 300.0) ||
+                !std::isfinite(robot.posToRobot.x) || !std::isfinite(robot.posToRobot.y)) continue;
+            motion_safety::addObstacle(limits, {robot.posToRobot.x, robot.posToRobot.y},
+                                       peerMargin, deceleration, reaction + age / 1000.0, 0.5);
+            ++robots;
+        }
+    }
+    if (brain->get_parameter_or<bool>("motion_safety.depth_guard_enabled", true)) {
+        const double margin = brain->get_parameter_or<double>("motion_safety.obstacle_clearance", 0.55);
+        const double maxAge = brain->config->get_obstacle_memory_msecs();
+        for (const auto &obstacle : brain->data->getObstacles()) {
+            if (!std::isfinite(obstacle.confidence) ||
+                obstacle.confidence < brain->config->get_occupancy_threshold() ||
+                !motion_safety::recent(brain->msecsSince(obstacle.timePoint), maxAge)) continue;
+            if (!std::isfinite(obstacle.posToRobot.x) || !std::isfinite(obstacle.posToRobot.y)) continue;
+            motion_safety::addObstacle(limits, {obstacle.posToRobot.x, obstacle.posToRobot.y},
+                                       margin, deceleration, reaction);
+            ++cells;
+        }
+    }
+    const double beforeX = vx, beforeY = vy;
+    auto guarded = motion_safety::constrain({vx, vy}, limits);
+    const double forward = brain->config->get_vx_limit();
+    double backward = brain->config->get_vx_limit_backward();
+    if (!(backward > 0.0) || backward > forward) backward = forward;
+    guarded = motion_safety::respectAxisCaps(guarded, forward, backward, vyCap);
+    vx = guarded.x;
+    vy = guarded.y;
+    if (std::hypot(vx - beforeX, vy - beforeY) > 1e-4) {
+        RCLCPP_INFO_THROTTLE(brain->get_logger(), *brain->get_clock(), 1000,
+            "[motion_guard] peers=%zu robots=%zu obstacles=%zu request=(%.2f,%.2f) limited=(%.2f,%.2f)",
+            peers, robots, cells, beforeX, beforeY, vx, vy);
+    }
+}
+
 int RobotClient::setVelocity(double x, double y, double theta, double vyLimitOverride,
                            double accelVyOverride)
 {
@@ -220,12 +325,27 @@ int RobotClient::setVelocity(double x, double y, double theta, double vyLimitOve
     }
 
     const double rawX = x, rawY = y, rawTheta = theta; // 限幅/最小速度补偿前的原始指令
-    if (!zl->odometryAllowsMotion())
+    double odomMotionScale = 1.0;
+    const bool odomAllowsMotion = zl->odometryAllowsMotion(&odomMotionScale);
+    if (!odomAllowsMotion)
     {
         // 在最小速度补偿和命令记忆前归零；仍允许零速请求完成行走模式初始化，避免预热死锁。
         x = y = theta = 0.0;
         RCLCPP_WARN_THROTTLE(brain->get_logger(), *brain->get_clock(), 1000,
                              "consistent 里程计未就绪或超时，本拍速度归零");
+    }
+    else if (odomMotionScale < 0.99)
+    {
+        // 处于恢复宽限期：按缩放系数折减速度，并对绝对速度施加严格安全限幅（仅允许微动激振）
+        x *= odomMotionScale;
+        y *= odomMotionScale;
+        theta *= odomMotionScale;
+        const double maxGraceVx = 0.12;
+        const double maxGraceVy = 0.12;
+        const double maxGraceVtheta = 0.25;
+        x = cap(x, maxGraceVx, -maxGraceVx);
+        y = cap(y, maxGraceVy, -maxGraceVy);
+        theta = cap(theta, maxGraceVtheta, -maxGraceVtheta);
     }
     brain->log->debug("RobotClient/setVelocity_in",
                       format("vx: %.2f  vy: %.2f  vtheta: %.2f", rawX, rawY, rawTheta));
@@ -305,7 +425,20 @@ int RobotClient::setVelocity(double x, double y, double theta, double vyLimitOve
         y = slew(y, _vy, accelVy, decelVy, dtCmd);
         theta = slew(theta, _vtheta, accelVtheta, decelVtheta, dtCmd);
     }
-    _vx = x; _vy = y; _vtheta = theta; // remember last command. Can be approximately used as the current robot's velocity.
+    // 硬保护必须在 minLin/slew 后执行，否则上一拍速度会使失效置零、近距停车重新变非零。
+    if (!odomAllowsMotion || !matchMotionPermission().move) {
+        x = y = theta = 0.0;
+    } else {
+        applyMotionSafety(x, y, vyCap);
+        if (odomMotionScale < 0.99) {
+            // 同比例缩放同时保持碰撞半空间约束，宽限期不能被最低步速或斜率恢复超过上限。
+            const auto grace = motion_safety::respectAxisCaps({x, y}, 0.12, 0.12, 0.12);
+            x = grace.x;
+            y = grace.y;
+            theta = cap(theta, 0.25, -0.25);
+        }
+    }
+    _vx = x; _vy = y; _vtheta = theta; // 记忆最终受保护指令，下一拍不会从旧的较快指令继续积分。
     _lastCmdTime = nowCmd;
     if (fabs(_vx) > 1e-3 || fabs(_vy) > 1e-3 || fabs(_vtheta) > 1e-3) _lastNonZeroCmdTime = brain->get_clock()->now();
 

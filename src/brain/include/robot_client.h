@@ -6,6 +6,7 @@
 #include "robot_io/ball_fwd.h"
 #include "robot_io/kick_targets.h"
 #include "robot_io/zl_io.h"
+#include "match_motion_gate.h"
 
 class Brain;  // Mutually dependent classes; forward declaration
 
@@ -25,8 +26,9 @@ enum class HeadSource : int
     ScanField = 1,   // CamScanField：未定位时巡视场地线，可被任何找球动作打断
     FindBall = 2,    // CamFindBall / CamFastScan：丢球后的 6 点扫场（两者点位已同源）
     TrackBall = 3,   // CamTrackBall：看见球或宽限期内朝最后已知位置收敛
-    VisionKick = 4,  // RLVisionKick：踢球前低头两段，时间敏感
-    Explicit = 5,    // MoveHead：行为树显式指定姿态（READY 抬头看场地线等）
+    SearchStable = 4, // 身体与头部交替搜球，覆盖旧目标跟踪；看见新球后立即退出此节点
+    VisionKick = 5,  // RLVisionKick：踢球前低头两段，时间敏感
+    Explicit = 6,    // MoveHead：行为树显式指定姿态（READY 抬头看场地线等）
 };
 
 /**
@@ -43,12 +45,17 @@ public:
 
     /** 建立 zl 侧收发接口（参数见 config.yaml 的 zl_io 段）。 */
     void init(const std::string& robot_name);
+    match_motion::Permission matchMotionPermission() const;
 
     /** 100Hz 驱动 zl 状态推进序列器与踢球交接状态机（由 Brain::tick 调用）。 */
     void tick();
 
     /** 门位姿合成（kick_targets）是否在稳定发布；视觉踢交棒门用它确认模型瞄门输入有效。 */
     bool kickTargetsActive() const;
+    robot_io::ZlIo::KickSnapshot kickSnapshot() const {
+        return zl ? zl->kickSnapshot() : robot_io::ZlIo::KickSnapshot{};
+    }
+    void abortVisualKick(const std::string &reason) { if (zl) zl->abortVisualKick(reason); }
 
     /**
      * @brief 头部位姿（相机光轴语义，弧度；内部转关节角并限幅）
@@ -69,6 +76,7 @@ public:
      * @return int , 0 indicates success
      */
     int requestHead(HeadSource src, double pitch, double yaw, double minHoldMs = 0.0);
+    void releaseHead(HeadSource src);
 
     /**
      * @brief 头部单一出口收口（每拍一次）：在行为树 tick 之后由 Brain::tick 调用。
@@ -144,6 +152,9 @@ public:
     void checkStuck();
 
 private:
+    // 在最小速度补偿/斜率限制之后施加，防止保护结果又被后处理抬高。
+    void applyMotionSafety(double &vx, double &vy, double vyCap);
+
     /** 头部请求槽位：每拍由 requestHead 写入，flushHead 读取仲裁。 */
     struct HeadRequest
     {
@@ -153,7 +164,7 @@ private:
         rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
         double minHoldMs = 0.0;
     };
-    static constexpr int kHeadSourceCount = 6;  // = HeadSource 枚举取值个数（0..5）
+    static constexpr int kHeadSourceCount = 7;  // HeadSource 枚举取值个数：0到6
 
     Brain* brain;
     std::unique_ptr<robot_io::ZlIo> zl;

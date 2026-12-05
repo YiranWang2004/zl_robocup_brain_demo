@@ -17,7 +17,6 @@ namespace
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRad2Deg = 180.0 / kPi;
 constexpr double kDeg2Rad = kPi / 180.0;
-constexpr double kConsistentOdomMaxAgeSec = 0.15;
 constexpr double kOdomFutureToleranceSec = 0.02;
 
 // 速度抑制窗用单调时钟：ROS 时间回退/跳变（本项目已多次出现）不能让保护窗变成
@@ -65,6 +64,7 @@ void ZlIo::init()
     paramOrDefault<int>(brain_, "zl_io.switch_model_intent_priority", -1);
   kick_model_name_ = paramOrDefault<std::string>(brain_, "zl_io.kick_model_name", "t4_kicking");
   kick_rl_timeout_sec_ = paramOrDefault<double>(brain_, "zl_io.kick_rl_timeout_sec", 8.0);
+  kick_return_model_ = paramOrDefault<std::string>(brain_, "zl_io.kick_return_model", "z01_pa_walk");
   restore_mix_attempts_ = paramOrDefault<int>(brain_, "zl_io.restore_mix_attempts", 1);
   restore_mix_interval_sec_ =
     paramOrDefault<double>(brain_, "zl_io.restore_mix_interval_sec", 0.8);
@@ -95,6 +95,15 @@ void ZlIo::init()
   if (!std::isfinite(consistent_odom_scale_) || consistent_odom_scale_ <= 0.0) {
     throw std::invalid_argument("zl_io.consistent_odom_scale 必须为正有限数");
   }
+  consistent_odom_max_age_sec_ = paramOrDefault<double>(
+    brain_, "zl_io.consistent_odom_max_age_sec", 0.30);
+  if (!std::isfinite(consistent_odom_max_age_sec_) || consistent_odom_max_age_sec_ <= 0.0) {
+    throw std::invalid_argument("zl_io.consistent_odom_max_age_sec 必须为有限正数");
+  }
+  RCLCPP_INFO(brain_->get_logger(),
+              "[ODOM_PROFILE] topic=%s convention=%s scale=%.3f max_age_ms=%.1f",
+              odom_topic.c_str(), odom_convention.c_str(), consistent_odom_scale_,
+              consistent_odom_max_age_sec_ * 1000.0);
   const auto accepted_debug_topic = paramOrDefault<std::string>(
     brain_, "zl_io.accepted_odom_debug_topic", "");
   if (!accepted_debug_topic.empty()) {
@@ -158,24 +167,30 @@ void ZlIo::sendTwist(double vx, double vy, double vyaw)
 {
   std::lock_guard<std::mutex> lk(mtx_);
 
-  if (damped_by_brain_) {
+  if (manual_damp_.locked || damped_by_brain_) {
     // 明确的阻尼指令之后忽略运动，直到 brain 重新请求行走。
+    return;
+  }
+
+  // 禁止位移的裁判阶段也不得借零速自愈逻辑重新启动步行序列。
+  if (!brain_->client->matchMotionPermission().move) {
+    cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
     return;
   }
 
   // 速度出口保护：
   //   ① 本体倒地（等 RobotState.fallen 就位后生效）→ 持续零速，等本体自行起身；
   //   ② 踢球结束抑制窗（zl_io.kick_settle_suppress_sec，默认 0.8 s）→ 窗内零速。
-  const bool fallen = brain_->data->recoveryState == RobotRecoveryState::HAS_FALLEN;
+  const bool recovering = brain_->data->recoveryState != RobotRecoveryState::IS_READY;
   const double now_sec = monoNowSec();
-  if (fallen || now_sec < velocity_suppress_until_sec_) {
+  if (recovering || return_guard_.waiting || now_sec < velocity_suppress_until_sec_) {
     geometry_msgs::msg::Twist zero;
     cmd_vel_pub_->publish(zero);
     if (now_sec - last_suppress_log_sec_ >= 0.5) {
       last_suppress_log_sec_ = now_sec;
       brain_->log->log(
         "zl_io/suppress",
-        fallen ? "本体倒地，强制零速"
+        recovering ? "本体跌落/恢复状态，强制零速" : return_guard_.waiting ? "尚未确认行走模型回切，保持零速"
                : format("踢球结束抑制窗，剩余 %.2fs，强制零速",
                         velocity_suppress_until_sec_ - now_sec));
     }
@@ -216,6 +231,10 @@ void ZlIo::sendHead(double pitch, double yaw)
 void ZlIo::requestWalk()
 {
   std::lock_guard<std::mutex> lk(mtx_);
+  if (manual_damp_.locked) return;
+  const auto permission = brain_->client->matchMotionPermission();
+  if (!permission.move && !(permission.recover &&
+      brain_->data->recoveryState == RobotRecoveryState::HAS_FALLEN)) return;
   damped_by_brain_ = false;
   seq_target_ = SeqTarget::Walk;
   brain_->log->log("zl_io/seq", "请求行走序列（ready -> walk）");
@@ -225,8 +244,11 @@ void ZlIo::requestDamp()
 {
   std::lock_guard<std::mutex> lk(mtx_);
   if (kick_rl_active_) {
-    finishKickMode("收到阻尼指令，踢球被打断");
+    finishKickMode("收到阻尼指令，踢球被打断", false);
   }
+  return_guard_.confirm();
+  restore_after_return_ = false;
+  restore_pending_ = false;
   damped_by_brain_ = true;
   seq_target_ = SeqTarget::Damp;
 
@@ -245,7 +267,8 @@ void ZlIo::stopMotion()
 void ZlIo::startVisualKick()
 {
   std::lock_guard<std::mutex> lk(mtx_);
-  if (kick_rl_active_) {
+  if (manual_damp_.locked || !brain_->client->matchMotionPermission().kick) return;
+  if (kick_rl_active_ || return_guard_.waiting) {
     return;
   }
   // 先切 RL（特技模式，头部交回策略低头看球），再切踢球动作模型。
@@ -255,6 +278,29 @@ void ZlIo::startVisualKick()
     "zl_io/kick",
     format("视觉踢球：已切 RL 并请求模型 %s（超时 %.1fs）", kick_model_name_.c_str(),
            kick_rl_timeout_sec_));
+}
+
+void ZlIo::abortVisualKick(const std::string & reason)
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (!kick_rl_active_) return;
+  // requestWalk 只推进主控状态，并不保证模型回切。中断显式归还行走模型。
+  if (zl_state_ != ZL_RL_ACTIVE || brain_->data->recoveryState != RobotRecoveryState::IS_READY) {
+    finishKickMode("外部状态中断: " + reason, false);
+    return;
+  }
+  return_guard_.begin(monoNowSec(), nowSec());
+  sendKickIntent("model", "switch_model", kick_return_model_.c_str());
+  finishKickMode("中断: " + reason);
+}
+
+ZlIo::KickSnapshot ZlIo::kickSnapshot() const
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto snapshot = kick_snapshot_;
+  snapshot.active = kick_rl_active_;
+  snapshot.return_pending = return_guard_.waiting;
+  return snapshot;
 }
 
 // ------------------------------------------------------------ 状态查询 ----
@@ -282,7 +328,14 @@ void ZlIo::tick()
 
 void ZlIo::stepSequencer()
 {
+  if (manual_damp_.locked) { seq_target_ = SeqTarget::None; return; }
   if (seq_target_ == SeqTarget::None) {
+    return;
+  }
+  const auto permission = brain_->client->matchMotionPermission();
+  if (seq_target_ == SeqTarget::Walk && !permission.move &&
+      !(permission.recover && brain_->data->recoveryState != RobotRecoveryState::IS_READY)) {
+    seq_target_ = SeqTarget::None;
     return;
   }
   if (nowSec() - last_intent_time_sec_ < intent_interval_sec_) {
@@ -331,20 +384,45 @@ void ZlIo::enterKickMode()
   sendKickIntent("config", "mode", "rl");
   kick_rl_active_ = true;
   kick_started_sec_ = nowSec();
+  const auto nextRound = kick_snapshot_.round + 1;
+  kick_snapshot_ = KickSnapshot{};
+  kick_snapshot_.round = nextRound;
+  kick_snapshot_.requested_sec = kick_started_sec_;
   kick_model_seen_ = false;
   kick_model_last_seen_sec_ = 0.0;
+  restore_after_return_ = false;
   restore_pending_ = false;
   restore_attempts_ = 0;
   // 新一轮踢球开始，清掉上一轮残留的速度抑制窗。
   velocity_suppress_until_sec_ = 0.0;
 }
 
-void ZlIo::finishKickMode(const std::string & reason)
+void ZlIo::finishKickMode(const std::string & reason, bool restoreMix)
 {
   kick_rl_active_ = false;
+  kick_snapshot_.finished_sec = nowSec();
+  kick_snapshot_.reason = reason;
+  brain_->log->log("zl_io/kick_result", format(
+    "round=%llu selected=%d inference_seen=%d returned=%d requested=%.3f activated=%.3f finished=%.3f reason=%s hit=unverified",
+    static_cast<unsigned long long>(kick_snapshot_.round), kick_snapshot_.selected, kick_snapshot_.seen,
+    kick_snapshot_.returned, kick_snapshot_.requested_sec, kick_snapshot_.activated_sec,
+    kick_snapshot_.finished_sec, reason.c_str()));
   // 击球瞬间本体可能仍在侧倾：11-09 实测 motion ended 后 1 s 内侧倾 17°→81°。
   // 结束后开一个短抑制窗，避免 brain 立即追球/加速把机身压翻。
   velocity_suppress_until_sec_ = monoNowSec() + std::max(0.0, kick_settle_suppress_sec_);
+  if (!restoreMix) { restore_after_return_ = false; restore_pending_ = false; return; }
+  if (return_guard_.waiting) {
+    restore_after_return_ = true;
+    restore_pending_ = false;
+    brain_->log->log("zl_io/kick", "等待行走模型推理确认后恢复 MIX；保持零速");
+    return;
+  }
+  restoreMixAfterKick(reason);
+}
+
+void ZlIo::restoreMixAfterKick(const std::string & reason)
+{
+  restore_after_return_ = false;
   sendKickIntent("config", "mode", "mix");
   restore_pending_ = true;
   restore_attempts_ = 1;
@@ -357,8 +435,23 @@ void ZlIo::finishKickMode(const std::string & reason)
 
 void ZlIo::tickKickMode()
 {
+  if (manual_damp_.locked) return;
   const double now_sec = nowSec();
+  // 倒地/起身交给本体恢复，不能由踢球超时重新夺取行走模型。
+  if (brain_->data->recoveryState != RobotRecoveryState::IS_READY) {
+    return_guard_.confirm(); restore_after_return_ = false; restore_pending_ = false;
+    if (kick_rl_active_) finishKickMode("恢复状态中断", false);
+    return;
+  }
+  // 切换/待命阶段不发送回切重试或 MIX，避免争抢主控；等待正常状态反馈。
+  if (zl_state_ != ZL_RL_ACTIVE) return;
+  if (return_guard_.retry(monoNowSec())) {
+    sendKickIntent("model", "switch_model", kick_return_model_.c_str());
+    brain_->log->warn("zl_io/kick_return", format("行走模型回切未确认，重试 %d/3；持续零速", return_guard_.attempts));
+  }
   if (kick_rl_active_ && (now_sec - kick_started_sec_) > kick_rl_timeout_sec_) {
+    return_guard_.begin(monoNowSec(), now_sec);
+    sendKickIntent("model", "switch_model", kick_return_model_.c_str());
     finishKickMode("超时兜底（未见模型回切）");
     return;
   }
@@ -409,6 +502,8 @@ void ZlIo::sendIntent(
   const char * intent_type, const char * command, const char * action,
   const std::string & source_override, int priority_override)
 {
+  // 最后一道出口保护：锁定时只允许继续请求阻尼。
+  if (manual_damp_.locked && std::string(command) != "damp") return;
   robot_interfaces::msg::RobotIntent intent;
   intent.header.stamp = brain_->now();
   intent.source = source_override.empty() ? intent_source_ : source_override;
@@ -437,7 +532,28 @@ void ZlIo::onZlState(const robot_interfaces::msg::RobotState & msg)
       "zl_io/state", format("收到 zl_robot 状态: %s(%u)", msg.state_name.c_str(),
                             static_cast<unsigned>(msg.state)));
   }
+  const bool wasLocked = manual_damp_.locked;
+  manual_damp_.observe(msg.state == ZL_DAMP,
+      msg.state == ZL_DO_READY || msg.state == ZL_READY,
+      msg.state == ZL_RL_ACTIVE);
+  if (manual_damp_.locked) {
+    seq_target_ = SeqTarget::None;
+    return_guard_.confirm(); restore_after_return_ = false; restore_pending_ = false;
+    if (!wasLocked) {
+      cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+      brain_->log->warn("zl_io/manual_stop", "阻尼停止锁定：取消自动行走、起身和踢球请求，等待人工准备并进入行走");
+    }
+  } else if (wasLocked) {
+    damped_by_brain_ = false;
+    brain_->data->recoveryPerformed = false;
+    brain_->data->recoveryPerformedRetryCount = 0;
+    brain_->log->log("zl_io/manual_stop", "已观察到准备后进入行走，解除阻尼停止锁定");
+  }
   zl_state_ = msg.state;
+  if (msg.state == ZL_DAMP || msg.state == ZL_FAULT || msg.state == ZL_SHUTDOWN) {
+    return_guard_.confirm(); restore_after_return_ = false; restore_pending_ = false;
+    if (kick_rl_active_) finishKickMode("主控阻尼/故障/关机中断", false);
+  }
 }
 
 void ZlIo::onJointStates(const robot_interfaces::msg::JointStates & msg)
@@ -493,7 +609,10 @@ void ZlIo::onOdom(const nav_msgs::msg::Odometry & msg)
   if (odom_consistent_) {
     const double sample_sec = rclcpp::Time(msg.header.stamp).seconds();
     const double age = receive_sec - sample_sec;
-    if (sample_sec <= 0.0 || age < -kOdomFutureToleranceSec || age > kConsistentOdomMaxAgeSec) {
+    if (sample_sec <= 0.0 || age < -kOdomFutureToleranceSec || age > consistent_odom_max_age_sec_) {
+      RCLCPP_WARN_THROTTLE(brain_->get_logger(), *brain_->get_clock(), 1000,
+        "[ODOM_REJECT] reason=timestamp age_ms=%.1f max_age_ms=%.1f stamp=%.6f",
+        age * 1000.0, consistent_odom_max_age_sec_ * 1000.0, sample_sec);
       return;
     }
     // 同一时钟纪元拒绝重复和乱序；真正换纪元后允许新鲜采样重新建立时间。
@@ -582,22 +701,43 @@ void ZlIo::onRecovery(const std_msgs::msg::UInt8MultiArray & msg)
 void ZlIo::onRlStatus(const robot_interfaces::msg::RlManagerStatus & msg)
 {
   std::lock_guard<std::mutex> lk(mtx_);
-  if (!kick_rl_active_) {
-    return;
-  }
   const double now_sec = nowSec();
+  const double stamp_sec = static_cast<double>(msg.header.stamp.sec) +
+    static_cast<double>(msg.header.stamp.nanosec) * 1e-9;
+  const bool healthy = kick_lifecycle::healthyInference(msg.model_ready, msg.inference_active,
+    msg.inference_error, brain_->data->recoveryState == RobotRecoveryState::IS_READY,
+    zl_state_ == ZL_RL_ACTIVE);
+  if (return_guard_.waiting && msg.active_model == kick_return_model_ && healthy &&
+      kick_lifecycle::freshStatusAfter(stamp_sec, now_sec, return_guard_.requested_ros_sec)) {
+    return_guard_.confirm();
+    brain_->log->log("zl_io/kick_return", "已由请求后的新鲜状态确认行走模型推理");
+    velocity_suppress_until_sec_ = monoNowSec() + std::max(0.0, kick_settle_suppress_sec_);
+    if (restore_after_return_) restoreMixAfterKick("行走模型推理回切已确认");
+  }
+  if (!kick_rl_active_) return;
   if (msg.active_model == kick_model_name_) {
-    if (!kick_model_seen_) {
+    // 进入踢球的确认仍使用新鲜状态；正常回切恢复旧版接收时间判定。
+    if (!kick_lifecycle::freshStatusAfter(stamp_sec, now_sec, kick_started_sec_)) return;
+    if (!kick_snapshot_.selected) {
+      kick_snapshot_.selected = true;
+      brain_->log->log("zl_io/kick", format("踢球模型已选中: %s ready=%d inference=%d error=%d",
+        msg.active_model.c_str(), msg.model_ready, msg.inference_active, msg.inference_error));
+    }
+    if (!kick_model_seen_ && healthy) {
       kick_model_seen_ = true;
-      brain_->log->log("zl_io/kick", format("踢球模型已激活: %s", msg.active_model.c_str()));
+      kick_snapshot_.seen = true;
+      kick_snapshot_.activated_sec = now_sec;
+      brain_->log->log("zl_io/kick", format("踢球模型推理已确认: %s；实际击球仍需观测", msg.active_model.c_str()));
     }
     kick_model_last_seen_sec_ = now_sec;
     return;
   }
-  // 已确认切到踢球模型、且已回切到其它模型并稳定一小段（避开切换瞬时抖动）。
+  // 恢复旧版回切语义：非踢球模型反馈距最后踢球反馈超过0.3秒即结束。
+  // 使用NX回调时间，不要求行走模型推理健康；returned表示旧版回合释放确认。
   constexpr double kBackDebounceSec = 0.3;
   if (kick_model_seen_ && (now_sec - kick_model_last_seen_sec_) >= kBackDebounceSec) {
-    finishKickMode("回合结束，模型已回切: " + msg.active_model);
+    kick_snapshot_.returned = true;
+    finishKickMode("回合结束，模型已回切: " + msg.active_model, true);
   }
 }
 
@@ -643,15 +783,37 @@ double ZlIo::lastOdomSec() const
   return odom_stamp_sec_;
 }
 
-bool ZlIo::odometryAllowsMotion() const
+bool ZlIo::odometryAllowsMotion(double* motion_scale) const
 {
   std::lock_guard<std::mutex> lk(mtx_);
+  if (motion_scale) *motion_scale = 1.0;
   if (!odom_consistent_) {
     return true;
   }
+  if (odom_stamp_sec_ <= 0.0) {
+    if (motion_scale) *motion_scale = 0.0;
+    return false;
+  }
   const double age = nowSec() - odom_stamp_sec_;
-  return odom_stamp_sec_ > 0.0 && age >= -kOdomFutureToleranceSec &&
-         age <= kConsistentOdomMaxAgeSec;
+  if (age < -kOdomFutureToleranceSec) {
+    if (motion_scale) *motion_scale = 0.0;
+    return false;
+  }
+  if (age <= consistent_odom_max_age_sec_) {
+    return true;
+  }
+  // 与 dev_lemmy 一致：短时过期允许降速请求，长期失联禁止运动。
+  constexpr double kOdomGracePeriodSec = 1.50;
+  if (age <= kOdomGracePeriodSec) {
+    if (motion_scale) *motion_scale = 0.35;
+    RCLCPP_WARN_THROTTLE(
+      brain_->get_logger(), *brain_->get_clock(), 1000,
+      "[ODOM_GATE] 里程计短时超窗 (age=%.1fms > %.1fms)，激活自愈恢复宽限期 (速度缩放=0.35) 提供激振",
+      age * 1000.0, consistent_odom_max_age_sec_ * 1000.0);
+    return true;
+  }
+  if (motion_scale) *motion_scale = 0.0;
+  return false;
 }
 
 bool ZlIo::isZlActive() const

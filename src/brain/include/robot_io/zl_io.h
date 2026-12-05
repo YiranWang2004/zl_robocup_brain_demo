@@ -1,6 +1,6 @@
 #pragma once
 
-// zl_robot 原生 I/O（厂商接口，2026-11-03 起替代 brain_zl_bridge）。
+// zl_robot 原生 I/O（robotcup_combine 自研，2026-11-03 起替代 brain_zl_bridge）。
 //
 // 职责：RobotClient 的唯一下行出口与上行入口，直接说 zl_robot 的语言：
 //   下行  /cmd_vel、/robot/input/intent、/robot/external/head_control
@@ -17,6 +17,8 @@
 // 保护（旧桥"全在单线程 executor 所以无锁"的前提在进程内已不成立）。
 
 #include <cstdint>
+#include "kick_lifecycle.h"
+#include "manual_damp_guard.h"
 #include <mutex>
 #include <string>
 
@@ -81,6 +83,14 @@ public:
   void requestWalk();
   void requestDamp();
   void startVisualKick();
+  void abortVisualKick(const std::string & reason);
+  struct KickSnapshot {
+    bool selected = false, active = false, seen = false, returned = false, return_pending = false;
+    double requested_sec = 0.0, activated_sec = 0.0, finished_sec = 0.0;
+    uint64_t round = 0;
+    std::string reason;
+  };
+  KickSnapshot kickSnapshot() const;
   void stopMotion();
 
   // ---------------- 状态查询 ----------------
@@ -100,7 +110,8 @@ public:
   NavSnapshot navSnapshot() const;
   double lastOdomSec() const;
   // consistent 来源失效时禁止基于过期位姿继续运动；legacy 沿用原行为。
-  bool odometryAllowsMotion() const;
+  // 可选输出：正常 1.0，短时超时宽限 0.35，不允许运动 0.0。
+  bool odometryAllowsMotion(double* motion_scale = nullptr) const;
 
 private:
   // ---------------- 上行回调 ----------------
@@ -118,7 +129,8 @@ private:
     const std::string & source_override = "", int priority_override = -1);
   void sendKickIntent(const char * intent_type, const char * command, const char * action = "");
   void enterKickMode();
-  void finishKickMode(const std::string & reason);
+  void finishKickMode(const std::string & reason, bool restoreMix = true);
+  void restoreMixAfterKick(const std::string & reason);
   void tickKickMode();
   void stepSequencer();
   double nowSec() const;
@@ -154,6 +166,7 @@ private:
   std::string cmd_vel_topic_ = "/cmd_vel";
   bool odom_consistent_ = false;
   double consistent_odom_scale_ = 1.0;
+  double consistent_odom_max_age_sec_ = 0.30;
 
   // ---- 接口 ----
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
@@ -191,11 +204,16 @@ private:
   // ---- 下行状态 ----
   SeqTarget seq_target_ = SeqTarget::None;
   bool damped_by_brain_ = false;
+  ManualDampGuard manual_damp_;
   double last_intent_time_sec_ = 0.0;
 
   // ---- 踢球交接（RL <-> MIX）----
   bool kick_rl_active_ = false;
+  KickSnapshot kick_snapshot_;
+  kick_lifecycle::ReturnGuard return_guard_;
+  std::string kick_return_model_ = "z01_pa_walk";
   bool kick_model_seen_ = false;
+  bool restore_after_return_ = false;
   bool restore_pending_ = false;
   int restore_attempts_ = 0;
   double kick_started_sec_ = 0.0;
