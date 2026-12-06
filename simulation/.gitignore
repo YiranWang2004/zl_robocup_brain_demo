@@ -1,0 +1,5 @@
+/.local/
+/build/
+/build-rgbd/
+/logs/
+__pycache__/
