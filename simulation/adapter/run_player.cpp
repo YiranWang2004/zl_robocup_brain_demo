@@ -6,6 +6,7 @@
 #include "sim/z01_bridge.h"
 #include <yaml-cpp/yaml.h>
 #ifdef Z01_RGBD_VISION
+#include "soccer_vision/base/vision_run_log.h"
 #include "soccer_vision/vision_node.h"
 #endif
 #include <cerrno>
@@ -216,13 +217,17 @@ int run_player(const Args &args, int argc, char **argv) {
         if (config.rgbd)
             config.color_topic = YAML::LoadFile(vision_config)["camera"]["color_topic"].as<std::string>();
         auto bridge = std::make_shared<sim::Z01Bridge>(brain, config);
+#ifdef Z01_RGBD_VISION
+        std::optional<soccer_vision::VisionRunLog> vision_log;
+#endif
         rclcpp::executors::SingleThreadedExecutor exec;
         exec.add_node(brain);
         exec.add_node(bridge);
 #ifdef Z01_RGBD_VISION
         std::shared_ptr<soccer_vision::VisionNode> vision;
         if (config.rgbd && !args.command) {
-            vision = std::make_shared<soccer_vision::VisionNode>("vision_node");
+            vision_log.emplace();
+            vision = std::make_shared<soccer_vision::VisionNode>("vision_node", *vision_log);
             vision->Init(vision_config, "");
             exec.add_node(vision);
         }
