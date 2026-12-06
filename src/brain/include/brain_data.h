@@ -8,6 +8,7 @@
 #include <Eigen/Dense> 
 
 #include "types.h"
+#include "own_restart.h"
 #include "RoboCupGameControlData.h"
 
 using namespace std;
@@ -23,6 +24,8 @@ public:
     BrainData();
     /* ------------------------------------ Match-related state variables ------------------------------------ */
 
+    OwnRestart ownRestart;
+    int restartReceiver = 0;
     int score = 0;
     int oppoScore = 0;
     int secsRemaining = 0;  // Remaining match time (seconds)
@@ -107,6 +110,7 @@ public:
     }
 
 
+    Point2D kickTarget{0.0, 0.0};
     double kickDir = 0.; 
     string kickType = "shoot"; 
     bool isDirectShoot = false; 

@@ -1,4 +1,5 @@
 #include "game_controller_v20.h"
+#include "own_restart.h"
 #include "sim/game_controller.h"
 #include "sim/sexpr.h"
 
@@ -6,7 +7,74 @@
 #include <cassert>
 #include <string_view>
 
+namespace {
+void checkOwnRestarts()
+{
+    OwnRestart restart;
+    restart.award(gc20::throw_in, true, 2);
+    restart.award(gc20::throw_in, false, 2);
+    assert(restart.controls(3, 3, true));
+    restart.beginAttempt({1., 2.}, {1., 0.}, 0, 0);
+    restart.observeAttempt({1.03, 2.}, 40'000'000, 40'000'000);
+    assert(!restart.attemptTimedOut(40'000'000));
+    restart.release(60'000'000); // GS clears the set play on first contact.
+    assert(restart.waitsForAnotherPlayer(2, 3));
+    assert(restart.settling(200'000'000));
+    assert(!restart.settling(500'000'000));
+    assert(!restart.controls(3, 3, true));
+    assert(!restart.waitsForAnotherPlayer(2, 2));
+    assert(restart.controls(2, 2, true)); // The taker may play again, but without a direct shot.
+    assert(!restart.controls(2, 1, false));
+
+    restart.observeOtherTouch(100'000'000, {1., 0.}, false, 1.4);
+    restart.observeOtherTouch(150'000'000, {.3, 0.}, true, 1.4);
+    assert(restart.waitsForAnotherPlayer(2, 3)); // Merely rolling past another robot.
+    restart.observeOtherTouch(200'000'000, {.3, .1}, true, .25);
+    restart.observeOtherTouch(250'000'000, {-.9, .1}, true, 1.4);
+    assert(restart.waitsForAnotherPlayer(2, 3)); // Our feet were still near the ball.
+    restart.observeOtherTouch(950'000'000, {.2, .2}, true, 1.4);
+    assert(restart.waitsForAnotherPlayer(2, 3)); // A gap in observations is insufficient.
+    restart.observeOtherTouch(1'000'000'000, {1., .4}, true, 1.4);
+    assert(!restart.controls(2, 3, true));
+
+    restart.award(gc20::goal_kick, false, 1);
+    restart.notePlayerRange(1, .35);
+    restart.release(60'000'000); // Contact during approach, before the kick pulse.
+    assert(restart.waitsForAnotherPlayer(1, 3));
+    assert(!restart.controls(1, 2, false));
+    restart.award(gc20::goal_kick, false, 1);
+    restart.notePlayerRange(3, .30);
+    restart.release(60'000'000);
+    assert(restart.waitsForAnotherPlayer(3, 3));
+    assert(!restart.waitsForAnotherPlayer(1, 3));
+    restart.award(gc20::direct, true, 2);
+    assert(!restart.touched() && restart.taker() == 2);
+    restart.award(gc20::direct, false, 2);
+    restart.beginAttempt({0., 0.}, {1., 0.}, 0, 0);
+    restart.observeAttempt({0., .16}, 40'000'000, 40'000'000);
+    restart.observeAttempt({.16, 0.}, 80'000'000, 80'000'000);
+    restart.observeAttempt({.16, 0.}, 80'000'000, 90'000'000);
+    assert(!restart.touched()); // A sideways jump or repeated frame is insufficient.
+    assert(!restart.attemptTimedOut(1'060'000'000));
+    assert(restart.attemptTimedOut(3'800'000'000));
+    restart.observeAttempt({.03, 0.}, 4'210'000'000, 4'210'000'000);
+    assert(!restart.hasAttempt() && !restart.touched());
+    restart.beginAttempt({0., 0.}, {1., 0.}, 4'300'000'000, 4'300'000'000);
+    restart.observeAttempt({.15, 0.}, 4'340'000'000, 4'340'000'000);
+    restart.observeAttempt({.18, .01}, 4'380'000'000, 4'380'000'000);
+    assert(restart.touched() && !restart.hasAttempt());
+
+    // An indirect restart near goal should go across the field, not into
+    // the goal mouth. A kick-in at either touch line stays inside.
+    const auto indirect = restartPassTarget({5.0, 1.0}, 7., 4.5, 1.3, true);
+    assert(indirect.x() == 5.0 && indirect.y() != 1.0);
+    for (double y : {-4.48, 4.48})
+        assert(std::abs(restartPassTarget({0., y}, 7., 4.5, 1.3, true).y()) < std::abs(y));
+}
+}
+
 int main() {
+    checkOwnRestarts();
     // Fixture follows the GameController Rust serializer's byte order.
     std::array<uint8_t, 158> packet{
         'R', 'G', 'm', 'e', 20, 173, 3, 2, 1, 2, 3, 4, 0, 39,

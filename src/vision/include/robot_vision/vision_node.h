@@ -41,6 +41,7 @@ public:
 
     // cfg_paths 按顺序逐层覆盖 cfg_template_path；不存在的层会被跳过。
     void Init(const std::string &cfg_template_path, const std::vector<std::string> &cfg_paths);
+    bool models_ready() const { return detector_ && segmentor_; }
     void ColorCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg);
     void CompressedColorCallback(const sensor_msgs::msg::CompressedImage::SharedPtr msg);
     void SegmentationCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg);
@@ -56,6 +57,7 @@ public:
 
 private:
     bool use_depth_ = false;
+    bool pose_use_message_stamp_ = false;
     bool show_det_ = false;
     bool show_seg_ = false;
     bool publish_det_img_ = false;

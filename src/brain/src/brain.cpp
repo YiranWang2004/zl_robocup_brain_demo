@@ -563,7 +563,12 @@ void Brain::tick()
     // 球速估计必须在 handleCooperation 之后：球源 LOCAL↔TM 切换、本机确认锁都在那一步落定，
     // 这里才拿得到本拍最终的 data->ball。
     updateBallEstimate();
+    observeRestartTouch();
 
+    const int restartKind = data->ownRestart.kind();
+    const bool indirect = restartKind == gc20::indirect || restartKind == gc20::throw_in;
+    const bool ownRestartActive = data->ownRestart.controls(config->get_player_id(), data->liveCount, indirect);
+    tree->setEntry<bool>("own_restart_active", ownRestartActive);
     tree->tick();
 
     // 头部指令收口（2026-11-17）：本拍所有节点的 requestHead 在这里仲裁后只下发一次。
@@ -571,7 +576,7 @@ void Brain::tick()
     client->flushHead();
 
     // 贴身脱离兜底：放在行为树之后，压过本拍任何节点下发的速度
-    applySeparationBackoff();
+    if (!ownRestartActive) applySeparationBackoff();
     // 指令-位移一致性观测（只报警不改速度）
     client->checkStuck();
 
@@ -1501,8 +1506,10 @@ void Brain::gameControlCallback(const game_controller_interface::msg::GameContro
     const auto &theirs = msg.teams[ours == msg.teams.begin() ? 1 : 0];
     const auto decision = gc20::interpret(msg, teamId);
     const int phase = 2 * msg.game_phase + msg.first_half;
-    if (last_game_phase_ != -1 && phase != last_game_phase_)
+    if (last_game_phase_ != -1 && phase != last_game_phase_) {
         tree->setEntry<bool>("odom_calibrated", false);
+        data->ownRestart.reset();
+    }
     last_game_phase_ = phase;
 
     data->timeLastGamecontrolMsg = now();
@@ -1537,6 +1544,52 @@ void Brain::gameControlCallback(const game_controller_interface::msg::GameContro
         data->oppoPenalty[i] = penaltyForBrain(theirs, i);
         if (data->penalty[i] == gc20::unpenalized) ++data->liveCount;
         if (data->oppoPenalty[i] == gc20::unpenalized) ++data->oppoLiveCount;
+    }
+
+    const bool ownFreeKick = decision.our_restart && msg.game_phase != gc20::timeout &&
+        (msg.set_play == gc20::direct || msg.set_play == gc20::indirect ||
+         msg.set_play == gc20::throw_in || msg.set_play == gc20::goal_kick ||
+         msg.set_play == gc20::corner);
+    if (msg.state != gc20::playing || (!ownFreeKick && msg.set_play != gc20::none) ||
+        msg.game_phase == gc20::shootout) {
+        data->ownRestart.reset();
+        data->restartReceiver = 0;
+    } else if (ownFreeKick) {
+        const int goalkeeper = ours->goalkeeper > 0 && ours->goalkeeper <= msg.players_per_team
+            ? ours->goalkeeper : 1;
+        const auto eligible = [&](int player) {
+            return player >= 1 && player <= msg.players_per_team &&
+                   data->penalty[player - 1] == gc20::unpenalized;
+        };
+        // Use the same referee roster on every robot. Prefer the goalkeeper for
+        // goal kicks and a field player for other restarts.
+        int taker = eligible(goalkeeper) ? goalkeeper : 0;
+        if (msg.set_play != gc20::goal_kick || taker == 0) {
+            for (int player = 1; player <= msg.players_per_team; ++player) {
+                if (player != goalkeeper && eligible(player)) {
+                    taker = player;
+                    break;
+                }
+            }
+        }
+        if (data->ownRestart.awarded() && data->ownRestart.kind() == msg.set_play &&
+            eligible(data->ownRestart.taker())) {
+            taker = data->ownRestart.taker();
+        }
+        data->ownRestart.award(msg.set_play, decision.stopped, taker);
+        taker = data->ownRestart.taker();
+        data->restartReceiver = 0;
+        for (int player = 1; player <= msg.players_per_team; ++player) {
+            if (player == taker || !eligible(player)) continue;
+            data->restartReceiver = player;
+            if (player != goalkeeper) break;
+        }
+    } else {
+        const bool awarded = data->ownRestart.awarded();
+        data->ownRestart.release(now().nanoseconds());
+        if (awarded && data->ownRestart.touched() && data->ownRestart.taker() == playerId)
+            RCLCPP_INFO(get_logger(), "[restart] P%d hands off after Ball Free", playerId);
+        data->restartReceiver = 0;
     }
 
     const bool wasPenalized = tree->getEntry<bool>("gc_is_under_penalty");

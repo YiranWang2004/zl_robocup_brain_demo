@@ -35,12 +35,15 @@ void RobotClient::init(const std::string & robot_name)
 void RobotClient::tick()
 {
     zl->tick();
+    updateKickTargets();
+}
 
-    // 真实球门位姿合成（原 goal_pose_synth）：用 Brain 场地系位姿 + IMU 姿态，50Hz 输出。
+void RobotClient::updateKickTargets(bool force)
+{
     kick_targets->update(
         brain->data->robotPoseToField.x, brain->data->robotPoseToField.y,
         brain->data->robotPoseToField.theta, zl->lastOdomSec(), zl->navSnapshot(),
-        brain->now().seconds());
+        brain->now().seconds(), force);
 }
 
 bool RobotClient::kickTargetsActive() const
@@ -165,26 +168,48 @@ int RobotClient::standUp()
     return 0;
 }
 
-int RobotClient::RLVisionKick(bool start)
+bool RobotClient::prepareKick(robot_io::KickTargets::Aim aim)
 {
-    if (!start)
-    {
-        // 回合结束由 rl_manager 的 active_model 回切自动处理，无需显式退出。
-        return 0;
+    if (!brain->config->get_enable_auto_visual_kick() || kickActive() ||
+        !std::isfinite(aim.x) || !std::isfinite(aim.y) ||
+        !std::isfinite(aim.direction)) return false;
+    kick_targets->setAim(aim);
+    updateKickTargets(true);
+    if (kickTargetsActive()) {
+        brain->log->log("zl_io/kick", format("kick target=(%.2f, %.2f), direction=%.3f rad",
+                                             aim.x, aim.y, aim.direction));
+        return true;
     }
+    kick_targets->clearAim();
+    return false;
+}
+
+bool RobotClient::startKick(bool ownRestart)
+{
+    const auto &restart = brain->data->ownRestart;
     if (brain->tree->getEntry<bool>("gc_play_stopped") ||
         brain->tree->getEntry<bool>("gc_is_under_penalty") ||
+        brain->tree->getEntry<bool>("own_restart_active") != ownRestart ||
+        (ownRestart && (!restart.awarded() || restart.touched() ||
+            restart.taker() != brain->config->get_player_id())) ||
         (brain->tree->getEntry<string>("gc_game_sub_state_type") == "FREE_KICK" &&
          !brain->tree->getEntry<bool>("gc_is_sub_state_kickoff_side")))
-        return -1;
+        return false;
+    if (!brain->config->get_enable_auto_visual_kick() || !kick_targets->hasAim() ||
+        !kickTargetsActive() || kickActive()) return false;
     if (!zl->odometryAllowsMotion())
     {
         RCLCPP_WARN_THROTTLE(brain->get_logger(), *brain->get_clock(), 1000,
                              "consistent 里程计未就绪或超时，暂不启动踢球");
-        return -1;
+        return false;
     }
     zl->startVisualKick();
-    return 0;
+    return true;
+}
+
+bool RobotClient::kickActive() const
+{
+    return zl->kickActive();
 }
 
 int RobotClient::robocupWalk()
@@ -211,14 +236,20 @@ int RobotClient::waveHand(bool doWaveHand)
     return 0;
 }
 
+void RobotClient::stopMotion()
+{
+    _vx = _vy = _vtheta = 0.0;
+    _lastCmdTime = brain->now();
+    zl->stopMotion();
+    kick_targets->clearAim();
+}
+
 int RobotClient::setVelocity(double x, double y, double theta, double vyLimitOverride,
                            double accelVyOverride)
 {
     if (brain->tree->getEntry<bool>("gc_play_stopped") ||
         brain->tree->getEntry<bool>("gc_is_under_penalty")) {
-        _vx = _vy = _vtheta = 0.0;
-        _lastCmdTime = brain->now();
-        zl->stopMotion();
+        stopMotion();
         return 0;
     }
 

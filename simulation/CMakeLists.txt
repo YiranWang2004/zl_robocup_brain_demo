@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(z01_sim_client LANGUAGES CXX)
+project(z01_sim_client LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
@@ -10,6 +10,7 @@ find_package(yaml-cpp REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(LibXml2 REQUIRED)
 set(BTCPP_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BTCPP_UNIT_TESTS OFF CACHE BOOL "" FORCE)
 set(BTCPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
@@ -40,7 +41,8 @@ add_library(brain_core STATIC ${BRAIN_SOURCES})
 target_include_directories(brain_core PUBLIC ${ROOT}/src/brain/include ${EIGEN3_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(brain_core PUBLIC rclcpp_shim behaviortree_cpp ${OpenCV_LIBS})
 target_compile_options(brain_core PRIVATE -Wno-narrowing -Wno-deprecated-declarations)
-add_library(sim_comms STATIC ${ADAPTER}/sim/src/sexpr.cpp ${ADAPTER}/sim/src/connection.cpp ${ADAPTER}/sim/src/perceptions.cpp)
+add_library(sim_comms STATIC ${ADAPTER}/sim/src/sexpr.cpp ${ADAPTER}/sim/src/connection.cpp ${ADAPTER}/sim/src/perceptions.cpp
+            ${ADAPTER}/sim/src/rgbd_frame.cpp)
 target_include_directories(sim_comms PUBLIC ${ADAPTER}/sim/include)
 enable_testing()
 foreach(t sexpr timing)
@@ -56,8 +58,9 @@ target_link_libraries(z01_motion PUBLIC yaml-cpp Threads::Threads)
 
 target_compile_definitions(brain_core PRIVATE Z01_SIMULATION=1)
 
-add_library(z01_bridge STATIC ${ADAPTER}/sim/src/z01_bridge.cpp ${ADAPTER}/sim/src/game_controller.cpp)
-target_link_libraries(z01_bridge PUBLIC brain_core z01_motion sim_comms)
+add_library(z01_bridge STATIC ${ADAPTER}/sim/src/z01_bridge.cpp ${ADAPTER}/sim/src/game_controller.cpp
+            ${ADAPTER}/sim/src/camera_model.cpp)
+target_link_libraries(z01_bridge PUBLIC brain_core z01_motion sim_comms PRIVATE LibXml2::LibXml2)
 add_executable(run_player ${ADAPTER}/run_player.cpp)
 target_compile_definitions(run_player PRIVATE Z01_ASSETS_DIR="${ROOT}")
 target_link_libraries(run_player PRIVATE z01_bridge)
@@ -79,3 +82,29 @@ add_executable(game_controller_v20_test ${ADAPTER}/sim/test/game_controller_v20_
 target_link_libraries(game_controller_v20_test PRIVATE z01_bridge)
 target_compile_options(game_controller_v20_test PRIVATE -UNDEBUG)
 add_test(NAME game_controller_v20 COMMAND game_controller_v20_test)
+
+option(Z01_RGBD_VISION "Reuse the Z01 robot's VisionNode through the native client's message shim" OFF)
+if(Z01_RGBD_VISION)
+    find_package(PCL REQUIRED COMPONENTS common filters segmentation visualization)
+    find_path(ONNXRUNTIME_INCLUDE_DIRS onnxruntime_cxx_api.h
+              PATH_SUFFIXES onnxruntime onnxruntime/core/session)
+    find_library(ONNXRUNTIME_LIBRARIES NAMES onnxruntime)
+    if(NOT ONNXRUNTIME_INCLUDE_DIRS OR NOT ONNXRUNTIME_LIBRARIES)
+        message(FATAL_ERROR "RGB-D competition requires the ONNX Runtime C++ headers and library")
+    endif()
+    set(VISION "${ROOT}/src/vision")
+    add_library(z01_vision STATIC
+        ${VISION}/src/vision_node.cpp ${VISION}/src/img_bridge.cpp
+        ${VISION}/src/base/intrin.cpp ${VISION}/src/base/pose.cpp
+        ${VISION}/src/base/pointcloud_process.cpp ${VISION}/src/base/data_syncer.cpp
+        ${VISION}/src/model/detector.cc ${VISION}/src/model/segmentor.cc
+        ${VISION}/src/model/onnx/detection_impl.cpp ${VISION}/src/model/onnx/segmentation_impl.cpp
+        ${VISION}/src/pose_estimator/pose_estimator.cpp)
+    target_include_directories(z01_vision PUBLIC ${VISION}/include
+        PRIVATE ${ONNXRUNTIME_INCLUDE_DIRS} ${PCL_INCLUDE_DIRS})
+    target_compile_definitions(z01_vision PRIVATE Z01_SIMULATION=1 NO_CUDA)
+    target_link_libraries(z01_vision PUBLIC rclcpp_shim ${OpenCV_LIBS} Eigen3::Eigen
+        PRIVATE ${PCL_LIBRARIES} ${ONNXRUNTIME_LIBRARIES})
+    target_compile_definitions(run_player PRIVATE Z01_RGBD_VISION=1)
+    target_link_libraries(run_player PRIVATE z01_vision)
+endif()

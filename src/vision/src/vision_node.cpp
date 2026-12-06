@@ -12,7 +12,9 @@
 #include <fstream>
 
 #include <yaml-cpp/yaml.h>
+#ifndef Z01_SIMULATION
 #include "ament_index_cpp/get_package_share_directory.hpp"
+#endif
 
 #include "vision_interface/msg/detected_object.hpp"
 #include "vision_interface/msg/detections.hpp"
@@ -123,6 +125,7 @@ bool EstimateDepthAtPixel(const cv::Mat &depth, const cv::Point2f &uv, const Int
 VisionNode::VisionNode(const std::string &node_name, const rclcpp::NodeOptions &options) :
     rclcpp::Node(node_name, options) {
     this->declare_parameter<bool>("offline_mode", false);
+    this->declare_parameter<bool>("pose_use_message_stamp", false);
     this->declare_parameter<bool>("show_det", false);
     this->declare_parameter<bool>("show_seg", false);
     this->declare_parameter<bool>("publish_det_img", false);
@@ -163,12 +166,16 @@ void VisionNode::Init(const std::string &cfg_template_path,
 
     // 模型路径允许写成相对路径：先按当前工作目录找，找不到再到 vision 包
     // share 目录下找。这样从任意目录 ros2 launch 都能加载随包安装的模型。
-    auto resolve_model_path = [](YAML::Node model) {
+#ifdef Z01_SIMULATION
+    const auto package_share = std::filesystem::path(cfg_template_path).parent_path().parent_path();
+#else
+    const auto package_share = std::filesystem::path(ament_index_cpp::get_package_share_directory("vision"));
+#endif
+    auto resolve_model_path = [&](YAML::Node model) {
         if (!model || !model["model_path"]) return;
         const std::string path = model["model_path"].as<std::string>();
         if (path.empty() || path.front() == '/' || std::filesystem::exists(path)) return;
-        const auto share = ament_index_cpp::get_package_share_directory("vision");
-        const auto candidate = std::filesystem::path(share) / path;
+        const auto candidate = package_share / path;
         if (std::filesystem::exists(candidate)) {
             model["model_path"] = candidate.string();
         }
@@ -194,6 +201,7 @@ void VisionNode::Init(const std::string &cfg_template_path,
     this->get_parameter<bool>("save_data", save_data_);
     this->get_parameter<bool>("save_depth", save_depth_);
     this->get_parameter<bool>("offline_mode", offline_mode_);
+    this->get_parameter<bool>("pose_use_message_stamp", pose_use_message_stamp_);
     this->get_parameter<std::string>("color_topic", color_topic_);
     this->get_parameter<std::string>("depth_topic", depth_topic_);
     this->get_parameter<std::string>("intrin_topic", intrin_topic_);
@@ -204,8 +212,7 @@ void VisionNode::Init(const std::string &cfg_template_path,
         if(detection_model_path[0] == '/') {
             // absolute path, do nothing
         } else {
-            std::string package_path = ament_index_cpp::get_package_share_directory("vision");
-            detection_model_path = (std::filesystem::path(package_path) / detection_model_path).string();
+            detection_model_path = (package_share / detection_model_path).string();
         }
     }
 
@@ -217,8 +224,7 @@ void VisionNode::Init(const std::string &cfg_template_path,
         if(segmentation_model_path[0] == '/') {
             // absolute path, do nothing
         } else {
-            std::string package_path = ament_index_cpp::get_package_share_directory("vision");
-            segmentation_model_path = (std::filesystem::path(package_path) / segmentation_model_path).string();
+            segmentation_model_path = (package_share / segmentation_model_path).string();
         }
     }
     
@@ -305,9 +311,13 @@ void VisionNode::Init(const std::string &cfg_template_path,
     use_depth_ = as_or<bool>(node["use_depth"], false);
     data_syncer_ = std::make_shared<DataSyncer>(use_depth_);
     bool save_data_nonstationary = as_or<bool>(node["misc"]["save_data_nonstationary"], true);
-    std::string log_root = std::string(std::getenv("HOME")) + "/Workspace/vision_log/" + getTimeString();
-    data_logger_ = save_data_ ? std::make_shared<DataLogger>(log_root, save_data_nonstationary) : nullptr;
-    if (data_logger_) {
+    data_logger_.reset();
+    if (save_data_) {
+        const char *user_home = std::getenv("HOME");
+        const auto root = user_home ? std::filesystem::path(user_home) / "Workspace"
+                                    : std::filesystem::current_path();
+        const auto log_root = root / "vision_log" / getTimeString();
+        data_logger_ = std::make_shared<DataLogger>(log_root.string(), save_data_nonstationary);
         data_logger_->LogYAML(node, "vision_local.yaml");
     }
     seg_data_syncer_ = std::make_shared<DataSyncer>(false);
@@ -1124,7 +1134,7 @@ void VisionNode::PoseCallBack(const geometry_msgs::msg::PoseStamped::SharedPtr m
     // 板子与 NX 各自 NTP 同步但不同源（2026-11-11 实测偏差约 40~200 ms 量级），
     // 而图像时间戳是本机 now()，直接改用板端 stamp 会让位姿/图像同步整体平移。
     // 时钟同源（同一主机或启用 chrony/PTP 对齐）后再切成 header.stamp。
-    auto current_time = this->get_clock()->now();
+    const auto current_time = pose_use_message_stamp_ ? rclcpp::Time(msg->header.stamp) : this->get_clock()->now();
     double timestamp = static_cast<double>(current_time.nanoseconds()) * 1e-9;
 
     float x = msg->pose.position.x;

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import mujoco
 p=argparse.ArgumentParser(description=__doc__)
-p.add_argument('--server',type=Path,default=Path(__file__).resolve().parents[5]/'rcssservermj')
+p.add_argument('--server',type=Path,default=Path(__file__).resolve().parents[5]/'dancer-rcssservermj')
 a=p.parse_args()
 spec=mujoco.MjSpec.from_file(str(a.server/'src/rcsssmj/resources/robots/Z01/robot.xml'))
 standalone=spec.compile()

@@ -97,6 +97,7 @@ bool Connection::receive_message(std::string& out) {
                          (static_cast<uint32_t>(prefix[1]) << 16) |
                          (static_cast<uint32_t>(prefix[2]) << 8) |
                          static_cast<uint32_t>(prefix[3]);
+    if (len > 64u * 1024u * 1024u) return false;
     if (rcv_buffer_.size() < len) rcv_buffer_.resize(len);
     if (len > 0 && !recv_all(rcv_buffer_.data(), len)) return false;
     out.assign(reinterpret_cast<char*>(rcv_buffer_.data()), len);

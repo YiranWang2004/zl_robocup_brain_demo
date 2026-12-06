@@ -412,6 +412,16 @@ private:
     bool auto_declare_ = false;
 };
 
+// The in-process executor serializes every callback.
+enum class CallbackGroupType { MutuallyExclusive };
+class CallbackGroup {
+public:
+    using SharedPtr = std::shared_ptr<CallbackGroup>;
+};
+struct SubscriptionOptions {
+    CallbackGroup::SharedPtr callback_group;
+};
+
 class Node : public std::enable_shared_from_this<Node> {
 public:
     explicit Node(const std::string& name, const NodeOptions& = NodeOptions()) : name_(name) {
@@ -429,9 +439,13 @@ public:
         return std::make_shared<Publisher<T>>(topic, qos);
     }
 
+    CallbackGroup::SharedPtr create_callback_group(CallbackGroupType) {
+        return std::make_shared<CallbackGroup>();
+    }
+
     template <typename T, typename CallbackT>
     typename Subscription<T>::SharedPtr create_subscription(
-        const std::string& topic, const QoS& qos, CallbackT&& cb) {
+        const std::string& topic, const QoS& qos, CallbackT&& cb, const SubscriptionOptions& = {}) {
         (void)qos;
         return std::make_shared<Subscription<T>>(
             topic, detail::make_adapter<T>(std::forward<CallbackT>(cb)));

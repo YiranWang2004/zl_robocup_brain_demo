@@ -104,6 +104,7 @@ public:
 
     // Handle special states, such as kickoff, free kick, etc.
     void handleSpecialStates();
+    void observeRestartTouch();
 
     void registerLocatorNodes(BT::BehaviorTreeFactory &factory)
     {

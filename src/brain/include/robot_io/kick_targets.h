@@ -2,7 +2,7 @@
 
 // 真实球门位姿合成（原 brain_zl_bridge 的 goal_pose_synth 节点，2026-11-03 并入 brain）。
 //
-// 用「场地几何 + Brain 场地系位姿」算出基座系门心与门外法线，喂给 zl 侧 t4_kicking：
+// 将场地系战术目标和出球方向转换成 t4_kicking 使用的基座系目标点与法线：
 //   /robot/perception/target_destination(Point) / target_goal_normal(Vector3)
 // 实机上经 NX 域100 的 /soccer/goal_*_robot 话题 + 板侧 domain_bridge remap 落地；
 // 六机自包含形态（域内无 domain_bridge）可用参数直接把输出指向 zl 契约名。
@@ -13,6 +13,7 @@
 //   * 位姿无效/超时/越界/重定位跳变时**停止发布**（消费端零阶保持上一帧）。
 
 #include <map>
+#include <optional>
 #include <string>
 
 #include <rclcpp/rclcpp.hpp>
@@ -30,6 +31,13 @@ namespace robot_io
 class KickTargets
 {
 public:
+  struct Aim
+  {
+    double x;
+    double y;
+    double direction;
+  };
+
   explicit KickTargets(Brain * brain);
 
   void init();
@@ -37,9 +45,13 @@ public:
   // 由 RobotClient::tick() 每拍调用；pose 为 Brain 场地系位姿。
   void update(
     double pose_x, double pose_y, double pose_theta, double pose_stamp_sec,
-    const ZlIo::NavSnapshot & nav, double now_sec);
+    const ZlIo::NavSnapshot & nav, double now_sec, bool force = false);
 
-  // 门位姿是否在稳定发布（供视觉踢交棒门；enable=false 时不拦，保持旧兜底行为）。
+  void setAim(Aim aim) { aim_ = aim; }
+  void clearAim() { aim_.reset(); }
+  bool hasAim() const { return aim_.has_value(); }
+
+  // A fresh pose and an enabled publisher are required for a directed kick.
   bool active(double now_sec) const;
 
 private:
@@ -77,6 +89,7 @@ private:
   double prev_theta_ = 0.0;
   double stable_since_ = 0.0;
   double last_publish_sec_ = 0.0;
+  std::optional<Aim> aim_;
   std::map<std::string, double> warn_last_;
 
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr destination_pub_;

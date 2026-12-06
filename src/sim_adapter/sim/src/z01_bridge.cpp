@@ -2,6 +2,7 @@
 #include "sim/game_controller.h"
 #include "robot_common/ankle_transform.hpp"
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 namespace sim {
@@ -10,14 +11,21 @@ constexpr double rad = M_PI / 180.;
 Eigen::Matrix3d rz(double a) {
     return Eigen::AngleAxisd(a, Eigen::Vector3d::UnitZ()).toRotationMatrix();
 }
-Eigen::Matrix3d ry(double a) {
-    return Eigen::AngleAxisd(a, Eigen::Vector3d::UnitY()).toRotationMatrix();
+Eigen::Vector3d optical_ray(double azimuth, double elevation) {
+    const double az = azimuth * rad, el = elevation * rad;
+    return {-std::cos(el) * std::sin(az), -std::sin(el), std::cos(el) * std::cos(az)};
 }
+
 double wrap(double a) { return std::atan2(std::sin(a), std::cos(a)); }
 } // namespace
+std::string ClientConfig::camera_model_path() const {
+    if (!camera_model.empty()) return camera_model;
+    return (std::filesystem::absolute(assets).parent_path() /
+            "dancer-rcssservermj/src/rcsssmj/resources/robots/Z01/robot.xml").string();
+}
 Z01Bridge::Z01Bridge(std::shared_ptr<Brain> b, ClientConfig c)
     : Node("z01_sim_bridge"), brain_(std::move(b)), config_(std::move(c)),
-      motion_(config_.assets, config_.models) {
+      camera_(config_.camera_model_path()), motion_(config_.assets, config_.models) {
     twist_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel", 5, [this](const geometry_msgs::msg::Twist &m) {
             command_ = {m.linear.x, m.linear.y, m.angular.z};
@@ -27,9 +35,11 @@ Z01Bridge::Z01Bridge(std::shared_ptr<Brain> b, ClientConfig c)
         [this](const robot_interfaces::msg::RobotIntent &m) { intent(m); });
     head_sub_ = create_subscription<robot_interfaces::msg::HeadControl>(
         "/robot/external/head_control", 10, [this](const robot_interfaces::msg::HeadControl &m) {
+            const auto [yaw_min, yaw_max] = camera_.yaw_limits();
+            const auto [pitch_min, pitch_max] = camera_.pitch_limits();
             head_target_ = {
-                std::clamp(m.yaw * rad + (m.is_relative ? sample_.q[27] : 0), -1.57, 1.57),
-                std::clamp(m.pitch * rad + (m.is_relative ? sample_.q[28] : 0), -.436, .436)};
+                std::clamp(m.yaw * rad + (m.is_relative ? sample_.q[27] : 0), yaw_min, yaw_max),
+                std::clamp(m.pitch * rad + (m.is_relative ? sample_.q[28] : 0), pitch_min, pitch_max)};
         });
     state_pub_ = create_publisher<robot_interfaces::msg::RobotState>("/robot/state", 5);
     joints_pub_ =
@@ -43,6 +53,16 @@ Z01Bridge::Z01Bridge(std::shared_ptr<Brain> b, ClientConfig c)
         "/robot/router/active_intent", rclcpp::QoS(1).transient_local());
     truth_pub_ = create_publisher<geometry_msgs::msg::Pose2D>("/soccer/ground_truth_pose", 5);
     head_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/robot/head_to_base", 5);
+    color_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
+        brain_->config->get_image_camera_info_topic(), 5);
+    if (config_.rgbd) {
+        const auto qos = rclcpp::SensorDataQoS();
+        color_pub_ = create_publisher<sensor_msgs::msg::Image>(config_.color_topic, qos);
+        depth_pub_ = create_publisher<sensor_msgs::msg::Image>(brain_->config->get_depth_image_topic(), qos);
+        depth_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
+            brain_->config->get_depth_camera_info_topic(), qos);
+    }
+
     vision_pub_ = create_publisher<vision_interface::msg::Detections>("/soccer/detection", 5);
     const auto topic = [this](const char *parameter, const char *fallback) {
         return brain_->get_parameter_or<std::string>(parameter, fallback);
@@ -104,7 +124,7 @@ void Z01Bridge::intent(const robot_interfaces::msg::RobotIntent &m) {
         if (m.action == "t4_kicking" && active_ != Motion::recovery && !has_fallen_) {
             switch_policy(Motion::kick);
             state_ = 6;
-        } else if (m.action == "z01_pa_walk")
+        } else if (m.action == "z01_pa_walk" && active_ != Motion::recovery)
             switch_policy(Motion::walk);
     }
     intent_pub_->publish(active_intent_);
@@ -189,29 +209,34 @@ void Z01Bridge::receive(const Perceptions &p, bool accept_localization) {
     imu.acc.y = p.acc[1];
     imu.acc.z = p.acc[2];
     imu_pub_->publish(imu);
-    // All geometric observations use the torso-yaw, gravity-aligned frame.
-    Eigen::Matrix3d tilt = rz(-sample_.euler[2]) * rotation_;
-    cam_origin_ =
-        tilt * (Eigen::Vector3d(.0005, 0, .325) +
-                rz(sample_.q[27]) * (Eigen::Vector3d(0, 0, .054) +
-                                     ry(sample_.q[28]) * Eigen::Vector3d(.065162, 0, .0934945)));
-    cam_rotation_ = tilt * rz(sample_.q[27]) * ry(sample_.q[28] + .628319);
+    const auto tilt = (rz(-sample_.euler[2]) * rotation_).eval();
+    optical_to_base_ = camera_.optical_to_base(sample_.q[27], sample_.q[28], tilt);
     geometry_msgs::msg::PoseStamped hp;
     hp.header.stamp = now();
-    hp.pose.position.x = cam_origin_.x();
-    hp.pose.position.y = cam_origin_.y();
-    hp.pose.position.z = .83 + cam_origin_.z();
-    Eigen::Matrix3d optical;
-    optical << 0, 0, 1, -1, 0, 0, 0, -1, 0;
-    Eigen::Quaterniond cq(cam_rotation_ * optical);
+    hp.header.frame_id = "base_link";
+    hp.pose.position.x = optical_to_base_.translation().x();
+    hp.pose.position.y = optical_to_base_.translation().y();
+    hp.pose.position.z = optical_to_base_.translation().z();
+    const Eigen::Quaterniond cq(optical_to_base_.linear());
     hp.pose.orientation.w = cq.w();
     hp.pose.orientation.x = cq.x();
     hp.pose.orientation.y = cq.y();
     hp.pose.orientation.z = cq.z();
-    head_pose_pub_->publish(hp);
+    if (config_.rgbd) {
+        if (accept_localization) camera_history_.push_back({p.time, hp});
+        while (!camera_history_.empty() && p.time - camera_history_.front().server_time > 5.0)
+            camera_history_.pop_front();
+    } else {
+        head_pose_pub_->publish(hp);
+        if (!published_calibration_.width) {
+            auto header = hp.header;
+            header.frame_id = "camera_optical_frame";
+            publish_camera_info(camera_.intrinsics, header);
+        }
+    }
     if (p.has_gs)
         publish_game(p);
-    if (p.has_see && accept_localization)
+    if (p.has_see && accept_localization && !config_.rgbd)
         publish_vision(p);
     nav_msgs::msg::Odometry odom;
     odom.header.stamp = now();
@@ -287,12 +312,69 @@ void Z01Bridge::receive(const Perceptions &p, bool accept_localization) {
     }
     publish_status();
 }
-Eigen::Vector3d Z01Bridge::project(const SeenObject &o) const {
-    double az = o.azimuth * rad, el = o.elevation * rad;
-    return cam_origin_ + cam_rotation_ * Eigen::Vector3d(o.distance * std::cos(el) * std::cos(az),
-                                                         o.distance * std::cos(el) * std::sin(az),
-                                                         o.distance * std::sin(el));
+void Z01Bridge::publish_camera_info(const CameraIntrinsics &k, const std_msgs::msg::Header &header)
+{
+    sensor_msgs::msg::CameraInfo info;
+    info.header = header;
+    info.width = k.width;
+    info.height = k.height;
+    info.distortion_model = "plumb_bob";
+    info.k = {k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1};
+    info.r = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    info.p = {k.fx, 0, k.cx, 0, 0, k.fy, k.cy, 0, 0, 0, 1, 0};
+    color_info_pub_->publish(info);
+    if (depth_info_pub_) depth_info_pub_->publish(info);
+    published_calibration_ = k;
 }
+
+bool Z01Bridge::publish_rgbd(const RgbdFrame &frame)
+{
+    if (camera_history_.empty()) return false;
+    const auto pose = std::min_element(camera_history_.begin(), camera_history_.end(),
+        [&](const CameraPose &a, const CameraPose &b) {
+            return std::abs(a.server_time - frame.capture_time) <
+                   std::abs(b.server_time - frame.capture_time);
+        });
+    // The text clock is truncated to centiseconds, unlike the binary image time.
+    if (std::abs(pose->server_time - frame.capture_time) > .011) return false;
+
+    head_pose_pub_->publish(pose->pose);
+    auto header = pose->pose.header;
+    header.frame_id = "camera_optical_frame";
+    const auto &v = frame.intrinsics;
+    const auto &k = published_calibration_;
+    if (k.width != frame.width || k.height != frame.height ||
+        k.fx != v[0] || k.fy != v[1] || k.cx != v[2] || k.cy != v[3])
+        publish_camera_info({frame.width, frame.height, v[0], v[1], v[2], v[3]}, header);
+
+    sensor_msgs::msg::Image depth;
+    depth.header = header;
+    depth.width = frame.width;
+    depth.height = frame.height;
+    depth.encoding = "16UC1";
+    depth.step = frame.width * 2;
+    depth.data.assign(frame.depth.begin(), frame.depth.end());
+    if (std::abs(frame.depth_scale - .001) > 1e-8) {
+        for (size_t i = 0; i < depth.data.size(); i += 2) {
+            const unsigned raw = depth.data[i] | (unsigned(depth.data[i + 1]) << 8);
+            const unsigned mm = std::lround(std::clamp(raw * frame.depth_scale * 1000., 0., 65535.));
+            depth.data[i] = mm & 255;
+            depth.data[i + 1] = mm >> 8;
+        }
+    }
+    depth_pub_->publish(std::make_unique<sensor_msgs::msg::Image>(std::move(depth)));
+
+    sensor_msgs::msg::Image color;
+    color.header = header;
+    color.width = frame.width;
+    color.height = frame.height;
+    color.encoding = "rgb8";
+    color.step = frame.width * 3;
+    color.data.assign(frame.rgb.begin(), frame.rgb.end());
+    color_pub_->publish(std::make_unique<sensor_msgs::msg::Image>(std::move(color)));
+    return true;
+}
+
 void Z01Bridge::publish_vision(const Perceptions &p) {
     vision_interface::msg::Detections det;
     det.header.stamp = now();
@@ -302,27 +384,33 @@ void Z01Bridge::publish_vision(const Perceptions &p) {
             (!ball || object.distance < ball->distance))
             ball = &object;
     auto add = [&](const SeenObject &o, const std::string &label, double confidence = 100.) {
-        auto v = project(o);
+        const Eigen::Vector3d optical = o.distance * optical_ray(o.azimuth, o.elevation);
+        if (optical.z() <= 0) return;
+        const auto v = optical_to_base_ * optical;
         vision_interface::msg::DetectedObject d;
         d.label = label;
         d.confidence = confidence;
         d.position_projection = {float(v.x()), float(v.y())};
         d.position = {float(v.x()), float(v.y()), float(v.z())};
-        double x = 320 - o.azimuth / 120 * 640, y = 240 - o.elevation / 120 * 480;
-        d.xmin = std::lround(x - 5);
-        d.xmax = std::lround(x + 5);
-        d.ymin = std::lround(y - 5);
-        d.ymax = std::lround(y + 5);
+        const auto pixel = camera_.intrinsics.project(optical);
+        if (!pixel.allFinite() || pixel.x() < -.5 || pixel.x() >= camera_.intrinsics.width - .5 ||
+            pixel.y() < -.5 || pixel.y() >= camera_.intrinsics.height - .5) return;
+        d.xmin = std::max(0L, std::lround(pixel.x() - 5));
+        d.xmax = std::min(long(camera_.intrinsics.width - 1), std::lround(pixel.x() + 5));
+        d.ymin = std::max(0L, std::lround(pixel.y() - 5));
+        d.ymax = std::min(long(camera_.intrinsics.height - 1), std::lround(pixel.y() + 5));
         det.detected_objects.push_back(d);
     };
     vision_interface::msg::Ball ball_message;
     ball_message.header = det.header;
     if (ball) {
-        const auto position = project(*ball);
-        ball_message.x = position.x();
-        ball_message.y = position.y();
-        ball_message.confidence = 100;
         add(*ball, "Ball");
+        if (!det.detected_objects.empty()) {
+            const auto &position = det.detected_objects.back().position_projection;
+            ball_message.x = position[0];
+            ball_message.y = position[1];
+            ball_message.confidence = 100;
+        }
     }
     ball_pub_->publish(ball_message);
     for (auto &o : p.objects) {
@@ -348,17 +436,19 @@ void Z01Bridge::publish_vision(const Perceptions &p) {
                                   [](auto &a, auto &b) { return a.distance < b.distance; });
             add(o, "Opponent");
         }
-    // Camera footprint for the existing vision-box logic; no depth image exists.
-    for (auto angles : std::array<std::array<double, 2>, 5>{
-             {{60, 60}, {-60, 60}, {-60, -60}, {60, -60}, {0, 0}}}) {
-        double az = angles[0] * rad, el = angles[1] * rad;
-        Eigen::Vector3d ray =
-            cam_rotation_ *
-            Eigen::Vector3d(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
-        double z = std::abs(ray.z()) < 1e-6 ? -1e-6 : ray.z();
-        double t = -(.83 + cam_origin_.z()) / z;
-        det.corner_pos.push_back(cam_origin_.x() + t * ray.x());
-        det.corner_pos.push_back(cam_origin_.y() + t * ray.y());
+    // Same pixel order and ground-plane intersection as VisionNode.
+    const auto &k = camera_.intrinsics;
+    const auto &origin = optical_to_base_.translation();
+    const double camera_height = brain_->config->get_base_height_m() + origin.z();
+    for (const auto &uv : std::array<Eigen::Vector2d, 5>{
+             {{0, 0}, {k.width - 1., 0}, {k.width - 1., k.height - 1.},
+              {0, k.height - 1.}, {k.width / 2., k.height / 2.}}}) {
+        const Eigen::Vector3d ray = optical_to_base_.linear() *
+            Eigen::Vector3d((uv.x() - k.cx) / k.fx, (uv.y() - k.cy) / k.fy, 1.);
+        const double dz = std::copysign(std::max(std::abs(ray.z()), 1e-6), ray.z());
+        const double t = -camera_height / dz;
+        det.corner_pos.push_back(origin.x() + t * ray.x());
+        det.corner_pos.push_back(origin.y() + t * ray.y());
     }
     vision_pub_->publish(det);
 }

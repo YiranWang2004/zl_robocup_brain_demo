@@ -1,7 +1,7 @@
 # Z01 → rcssservermj 原生比赛客户端
 
 本目录构建现有 Brain、最小 ROS API 兼容层和 Z01 运控适配器。无需安装 ROS 2。
-server 只新增 `resources/robots/Z01/`，沿用原有 TCP 比赛协议、裁判和符号视觉。
+server 沿用原有 TCP 比赛协议和裁判。视觉支持 `See` 以及可选的 RGB-D 图像输入。
 
 **当前可运行接口与裁判流程；此前官方 PD 在 5 ms 物理步长下有振荡／漂移，尚不能认定完整比赛行为验收通过。按要求保留官方 PD。** 结果见 [VALIDATION.md](VALIDATION.md)。
 
@@ -12,7 +12,7 @@ server 只新增 `resources/robots/Z01/`，沿用原有 TCP 比赛协议、裁�
 终端 1，在 server 仓库运行原生入口
 
 ```bash
-cd /home/yiranwang/ZJUDancer/rcssservermj
+cd /home/yiranwang/ZJUDancer/dancer-rcssservermj
 PYTHONPATH=src ../zl_robocup_brain_demo/.local/venv/bin/python -m rcsssmj --sequential --sync --rules mf_26 --field hsl_m_26
 ```
 
@@ -36,9 +36,33 @@ large 3v3 使用 server 参数 `--rules lf_26 --field hsl_l_26`，两队客户�
 
 客户端默认连接 `127.0.0.1:60000`，可通过 `--host` 和 `--port` 指向独立 server。客户端启动后打印本队日志目录，默认位于 `simulation/logs/`，每名球员有自己的日志和 CSV。无图形环境可用 server 原生 `--no-render`，通过已有 monitor 端口发送 `(kickOff left)` 开球。
 
+### RGB-D 比赛
+
+在 Brain 仓库构建带实机视觉节点的客户端。需要 PCL 开发库、ONNX Runtime C++ 头文件和共享库。
+
+```bash
+cmake -S simulation -B build_sim/rgbd -DZ01_RGBD_VISION=ON
+cmake --build build_sim/rgbd -j4
+```
+
+server 在原命令中加 `--rgbd`。无显示器时可加 `--no-render` 并设置 `MUJOCO_GL=egl`，头部相机仍会渲染。
+两个队伍各用一条客户端命令。这里假设 `DET` 和 `SEG` 分别指向当前实机视觉配置对应的 YOLO 检测和场线分割 ONNX 文件。
+
+```bash
+./build_sim/rgbd/run_player --team-mode --team Z01Blue --team-id 29 --field middle --localization truth \
+  --rgbd --detection-model "$DET" --segmentation-model "$SEG"
+
+./build_sim/rgbd/run_player --team-mode --team Z01Red --team-id 39 --field middle --localization truth \
+  --rgbd --detection-model "$DET" --segmentation-model "$SEG"
+```
+
+`--localization measured` 同样可用。只验证图像、深度与采集位姿时，可用普通构建运行单人诊断 `./build_sim/run_player --rgbd --no-com --test-cmd 0,0,0 --duration 2`，无需视觉权重。成功接收后会打印分辨率和四个内参。
+
+仿真的相机定义在 server 的 `src/rcsssmj/resources/robots/Z01/robot.xml`。`camera_mount` 定义相机相对于俯仰关节的位姿，`rgbd` 定义分辨率和内参。当前使用示例内参及 640×480。更换标定时，更新 `resolution`、`focalpixel` 和 `principalpixel`，其中 `principalpixel = ((W−1)/2−cx, (H−1)/2−cy)`。`sensorsize` 保留有效的正数尺寸，`focalpixel` 和 `principalpixel` 指定像素标定。客户端默认读取同级 `dancer-rcssservermj` 的这份 XML，也可通过 `--camera-model` 指定 server 正在使用的模型文件。实机继续从 `CameraInfo` 和 `/robot/head_to_base` 接收逐机标定。
+
 ## 重建环境
 
-Linux x86_64，系统需要 C++17 编译器、CMake、Eigen3、OpenCV 开发库和 yaml-cpp；Python 需要 3.11+。
+Linux x86_64，系统需要 C++17 编译器、CMake、Eigen3、OpenCV、LibXml2 和 yaml-cpp 开发库。Python 需要 3.11+。
 首次构建会下载并校验 BehaviorTree.CPP 4.7.2。离线构建可将同版本的源码放入 `.local/deps/behaviortree_cpp/`。
 
 在已经解压官方 v1.2.26 AMD64 发行包的机器上运行：
@@ -46,7 +70,7 @@ Linux x86_64，系统需要 C++17 编译器、CMake、Eigen3、OpenCV 开发库�
 ```bash
 ./scripts/setup_sim.sh \
   --runtime /home/yiranwang/ZJUDancer/Z01/local/zl_robot \
-  --server /home/yiranwang/ZJUDancer/rcssservermj
+  --server /home/yiranwang/ZJUDancer/dancer-rcssservermj
 ```
 
 脚本校验 SHA-256、导入 `.local/motion`、建立 `.local/venv`、按 server 的 requirements 安装 MuJoCo 4.0.1 和官方运控所需的 Python 依赖，再构建与运行 CTest。每个球员客户端启动并回收一个官方运控子进程。系统开发库缺失时 CMake 会指出缺少的包。不从第三方重新下载策略，不修改实机配置覆盖层。
@@ -60,6 +84,10 @@ flowchart LR
     S[rcssservermj 原有 TCP 协议] --> P[S 表达式解析 / 队伍坐标转换]
     P -->|GS| G[裁判状态 / 分数 / 处罚映射]
     P -->|See| V[相机 FK / 球与机器人 / 标志点]
+    P -->|RGB-D| D[彩色图 / 对齐深度图 / CameraInfo / 采集时刻的相机位姿]
+    D --> N[实机共用 VisionNode]
+    N --> B
+    N --> F
     P -->|HJ / GYR / quat| M[关节与 IMU]
     P -->|现有 torso_pos，仅 truth| T[真值定位]
     M -->|仅 measured| O[v27 里程计 + Brain 视觉定位]
@@ -79,12 +107,12 @@ flowchart LR
 
 | 模式 | 机器人场地位置 | 球位置 | 球门目标 |
 |---|---|---|---|
-| `truth` | 现有 `torso_pos` + IMU 姿态，经本地 `/soccer/ground_truth_pose` 给 Brain | 原有带噪 `See`，相机 FK 转到本体水平坐标 | Brain 的场地位姿 + 对方球门坐标 |
-| `measured` | v27：关节／IMU／策略 ID 估计速度，积分里程计；Brain 用 `See` 标志点定位 | 同上 | 同上，取视觉校正后的位姿 |
+| `truth` | 现有 `torso_pos` + IMU 姿态，经本地 `/soccer/ground_truth_pose` 给 Brain | `See` 或 RGB-D 视觉检测，经相机位姿转换到本体水平坐标 | Brain 的场地位姿 + 对方球门坐标 |
+| `measured` | v27 用关节、IMU 和策略 ID 积分里程计，Brain 用所选视觉模式的标志点定位 | 同上 | 同上，取视觉校正后的位姿 |
 
 里程计在首次开局摆放后才建立原点，避免客队初始朝向被错误锁定。测量模式在入口就清除 `torso_pos`，不用于初始化、位置修正或重置检测。
 两种模式均无球真值协议扩展；IMU `quat` 是 server 原有姿态反馈。
-这里的视觉输入是 server 的符号检测，**不运行 RGB 检测／分割网络**，也不代表实机视觉链路已验证。
+默认 `See` 模式直接转换 server 提供的符号检测。RGB-D 模式调用共用的 `VisionNode` 做图像同步、检测、分割和三维投影。
 
 Brain 与适配器在同一进程内，通过最小消息层连接：
 

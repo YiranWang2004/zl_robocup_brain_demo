@@ -117,9 +117,7 @@ def handle_configuration(context, *args, **kwargs):
         num_players = 1
 
     if real_robot_mode:
-        # 单台实机不使用仿真真值。自动视觉踢球改为 launch 参数控制：
-        # 门感知（/robot/perception/target_destination）就绪后可传 true 实测，
-        # 默认仍为 false，避免在无门/无球感知时误切踢球模型。
+        # 实机用本机球观测和定位生成踢球目标，交接前检查两者均有效。
         auto_visual_kick = context.perform_substitution(
             LaunchConfiguration('enable_auto_visual_kick')).strip().lower() in ('true', '1')
         config.update({
@@ -177,9 +175,8 @@ def generate_launch_description():
             description='单台实机安全配置：无话题后缀、关闭真值注入'
         ),
         DeclareLaunchArgument(
-            'enable_auto_visual_kick', default_value='false',
-            description='实机是否允许自动视觉踢球（RLVisionKick.enableAutoVisualKick）；'
-                        '门感知 target_destination 有数据后再打开'
+            'enable_auto_visual_kick', default_value='true',
+            description='实机是否允许踢球策略（RLVisionKick.enableAutoVisualKick）'
         ),
         DeclareLaunchArgument(
             'enable_avoidance', default_value='',
@@ -197,8 +194,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'goal_synth', default_value='true',
-            description='实机是否开机即发布真实球门位姿（zl_io.kick_targets_enable）；'
-                        'false 时 zl 侧保持最后一帧/假门'
+            description='实机是否发布踢球目标（zl_io.kick_targets_enable）；关闭时禁止切踢球策略'
         ),
         DeclareLaunchArgument(
             'vision_config_path',

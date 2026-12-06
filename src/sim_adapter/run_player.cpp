@@ -4,6 +4,10 @@
 #include "sim/sexpr.h"
 #include "sim/timing.h"
 #include "sim/z01_bridge.h"
+#include <yaml-cpp/yaml.h>
+#ifdef Z01_RGBD_VISION
+#include "robot_vision/vision_node.h"
+#endif
 #include <cerrno>
 #include <csignal>
 #include <filesystem>
@@ -27,6 +31,7 @@ void install_stop_handlers() {
 }
 struct Args {
     sim::ClientConfig client;
+    std::string detection_model, segmentation_model;
     std::string host = "127.0.0.1", assets = Z01_ASSETS_DIR, log, protocol_log, log_dir;
     int port = 60000;
     double speed = 1, duration = 0, kick_at = -1;
@@ -58,6 +63,14 @@ Args parse(int argc, char **argv) {
             a.log_dir = next();
         else if (k == "--team-id")
             a.client.team_id = std::stoi(next());
+        else if (k == "--rgbd")
+            a.client.rgbd = true;
+        else if (k == "--camera-model")
+            a.client.camera_model = next();
+        else if (k == "--detection-model")
+            a.detection_model = std::filesystem::absolute(next()).string();
+        else if (k == "--segmentation-model")
+            a.segmentation_model = std::filesystem::absolute(next()).string();
         else if (k == "--num-players")
             a.client.players = std::stoi(next());
         else if (k == "--field")
@@ -93,12 +106,23 @@ Args parse(int argc, char **argv) {
                       "--num N  run a single player (default: 1)\n  "
                       "--field middle|large --localization truth|measured --num-players 3\n  "
                       "--models-dir PATH --sim-speed FACTOR --duration SECONDS --telemetry CSV\n  "
+                      "--rgbd --detection-model FILE.onnx --segmentation-model FILE.onnx\n  "
+                      "--camera-model /path/to/server/Z01/robot.xml\n  "
                       "--test-cmd vx,vy,wz --test-kick-at SECONDS --no-com");
             std::exit(0);
         } else
             throw std::runtime_error("unknown option: " + k);
     }
     a.client.assets = a.assets;
+    if (a.client.rgbd && !a.command) {
+#ifndef Z01_RGBD_VISION
+        throw std::runtime_error("RGB-D competition requires a build with -DZ01_RGBD_VISION=ON");
+#else
+        for (const auto &model : {a.detection_model, a.segmentation_model})
+            if (!std::filesystem::is_regular_file(model) || std::filesystem::path(model).extension() != ".onnx")
+                throw std::runtime_error("RGB-D competition requires --detection-model and --segmentation-model ONNX files");
+#endif
+    }
     if (a.client.models.empty())
         a.client.models = a.assets + "/.local/motion";
     if (a.client.field != "middle" && a.client.field != "large")
@@ -125,12 +149,12 @@ Args parse(int argc, char **argv) {
         throw std::runtime_error("--log-dir requires --team-mode");
     return a;
 }
-void configure(const Args &a) {
+void configure(const Args &a, const sim::CameraModel &camera) {
     auto &p = rclcpp::ParameterStore::instance();
     p.load_yaml_file(a.assets + "/src/brain/config/config.yaml");
     auto put = [&](const std::string &k, auto v) { p.set(k, rclcpp::ParamValue(v)); };
     put("tree_file_path", a.assets + "/src/brain/behavior_trees/game.xml");
-    put("vision_config_path", a.assets + "/simulation/config/vision.yaml");
+    put("vision_config_path", a.assets + "/src/vision/config/vision.yaml");
     put("vision_config_local_path", std::string(""));
     put("game.team_id", int64_t(a.client.team_id));
     put("game.player_id", int64_t(a.client.player));
@@ -152,16 +176,27 @@ void configure(const Args &a) {
     put("RLVisionKick.enableAutoVisualKick", true);
     put("RLVisionKick.autoVisualKickEnableDistMin", .25);
     put("RLVisionKick.autoVisualKickEnableDistMax", .75);
-    put("robot.head_yaw_limit_left", 1.57);
-    put("robot.head_yaw_limit_right", -1.57);
-    put("robot.head_pitch_limit_up", .20);
-    put("robot.head_pitch_limit_down", 1.06);
+    const auto [yaw_min, yaw_max] = camera.yaw_limits();
+    const auto [pitch_min, pitch_max] = camera.pitch_limits();
+    put("robot.head_yaw_limit_left", yaw_max);
+    put("robot.head_yaw_limit_right", yaw_min);
+    put("robot.head_pitch_limit_up", camera.optical_pitch(pitch_min));
+    put("robot.head_pitch_limit_down", camera.optical_pitch(pitch_max));
+    put("zl_io.head_pitch_offset_deg", -camera.optical_pitch(0) * 180.0 / M_PI);
+    if (a.client.rgbd) {
+        put("pose_use_message_stamp", true);
+        put("detection_model_path", a.detection_model);
+        put("segmentation_model_path", a.segmentation_model);
+        put("save_data", false);
+        put("save_depth", false);
+    }
 }
 int run_player(const Args &args, int argc, char **argv) {
     try {
         install_stop_handlers();
         rclcpp::init(argc, argv);
-        configure(args);
+        const sim::CameraModel camera(args.client.camera_model_path());
+        configure(args, camera);
         sim::SimulationClock clock;
         clock.anchor(0);
         rclcpp::set_sim_time_hook([&]() { return rclcpp::Time(clock.now_ns()); });
@@ -173,13 +208,27 @@ int run_player(const Args &args, int argc, char **argv) {
         // to initialize before the referee leaves INITIAL.
         brain->data->lastSuccessfulLocalizeTime =
             brain->now() - rclcpp::Duration::from_seconds(1.0);
-        brain->config->cameraImageWidth = 640;
-        brain->config->cameraImageHeight = 480;
-        auto bridge = std::make_shared<sim::Z01Bridge>(brain, args.client);
+        brain->config->cameraImageWidth = camera.intrinsics.width;
+        brain->config->cameraImageHeight = camera.intrinsics.height;
+        const auto vision_config = args.assets + "/src/vision/config/vision.yaml";
+        auto config = args.client;
+        if (config.rgbd)
+            config.color_topic = YAML::LoadFile(vision_config)["camera"]["color_topic"].as<std::string>();
+        auto bridge = std::make_shared<sim::Z01Bridge>(brain, config);
         brain->client->standUp();
         rclcpp::executors::SingleThreadedExecutor exec;
         exec.add_node(brain);
         exec.add_node(bridge);
+#ifdef Z01_RGBD_VISION
+        std::shared_ptr<robot_vision::VisionNode> vision;
+        if (config.rgbd && !args.command) {
+            vision = std::make_shared<robot_vision::VisionNode>("vision_node");
+            vision->Init(vision_config, {});
+            if (!vision->models_ready())
+                throw std::runtime_error("VisionNode could not initialize the RGB-D detection and segmentation models");
+            exec.add_node(vision);
+        }
+#endif
         sim::Connection conn;
         if (!conn.connect(args.host, args.port, &stopping)) {
             if (stopping)
@@ -194,7 +243,8 @@ int run_player(const Args &args, int argc, char **argv) {
         sim::SimulationPacer pacer(args.speed);
         double first = -1, last = -1;
         bool beamed = false, kicked = false;
-        size_t frames = 0;
+        size_t frames = 0, rgbd_frames = 0;
+        double last_rgbd = -1;
         std::ofstream telemetry;
         if (!args.log.empty()) {
             telemetry.open(args.log);
@@ -214,7 +264,8 @@ int run_player(const Args &args, int argc, char **argv) {
         while (!stopping && conn.receive_message(payload)) {
             if (protocol)
                 protocol << "IN " << payload << '\n';
-            auto p = sim::parse_perceptions(sim::parse_sexpr(payload));
+            const auto message = sim::parse_sexpr(payload);
+            auto p = sim::parse_perceptions(message);
             if (!p.has_time) {
                 if (payload.find("error") != std::string::npos)
                     throw std::runtime_error(payload);
@@ -239,6 +290,24 @@ int run_player(const Args &args, int argc, char **argv) {
             }
             const bool needs_beam = !beamed && p.has_gs && p.game_state == "initial";
             bridge->receive(p, !needs_beam);
+            if (config.rgbd) {
+                for (const auto &expr : message) {
+                    if (expr.tag() != "RGBD") continue;
+                    const auto id = sim::rgbd_frame_number(expr);
+                    if (!conn.receive_message(payload))
+                        throw std::runtime_error("Missing binary RGB-D packet");
+                    const auto frame = sim::decode_rgbd(payload, id);
+                    if (bridge->publish_rgbd(frame)) {
+                        last_rgbd = p.time;
+                        if (++rgbd_frames == 1)
+                            std::fprintf(stderr, "[rgbd] %dx%d fx=%.3f fy=%.3f cx=%.3f cy=%.3f\n",
+                                         frame.width, frame.height, frame.intrinsics[0], frame.intrinsics[1],
+                                         frame.intrinsics[2], frame.intrinsics[3]);
+                    }
+                }
+                if (p.time - (last_rgbd < 0 ? first : last_rgbd) > 3)
+                    throw std::runtime_error("No synchronized RGB-D frames; check server --rgbd and camera model");
+            }
             exec.spin_some();
             if (!args.command && !needs_beam)
                 for (auto t : ticks.ticks_for_frame(ns, dt)) {
@@ -262,6 +331,7 @@ int run_player(const Args &args, int argc, char **argv) {
                     "(beam " + std::to_string(bx) + " " + std::to_string(by) + " -90)" + action;
                 beamed = true;
             }
+            if (config.rgbd && frames == 0) action = "(rgbd 1 rgb 1)" + action;
             if (protocol)
                 protocol << "OUT " << action << '\n';
             pacer.wait_for_frame(p.time);

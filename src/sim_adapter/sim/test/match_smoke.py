@@ -82,7 +82,7 @@ def main():
             stack.callback(stop, process, sig)
             return process
 
-        server_src = ROOT.parent / "rcssservermj/src"
+        server_src = ROOT.parent / "dancer-rcssservermj/src"
         rules, field = ("mf_26", "hsl_m_26") if args.field == "middle" else ("lf_26", "hsl_l_26")
         server = launch(
             "server",

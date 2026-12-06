@@ -129,12 +129,13 @@ void BrainCommunication::sendTeamMessage(const rclcpp::Time &now) {
     msg.playerId = brain_->config->get_player_id();
     msg.playerRole = role == "striker" ? 1 : role == "goal_keeper" ? 2 : 3;
     msg.isAlive = data.tmImAlive && calibrated;
-    msg.isLead = data.tmImLead;
-    msg.ballDetected = data.ballDetected && calibrated;
+    const bool yielding = data.ownRestart.waitsForAnotherPlayer(msg.playerId, data.liveCount);
+    msg.isLead = data.tmImLead && !yielding;
+    msg.ballDetected = data.ballDetected && calibrated && !yielding;
     msg.ballLocationKnown = brain_->tree->getEntry<bool>("ball_location_known") && calibrated;
     msg.ballConfidence = calibrated ? data.ball.confidence : 0.0;
     msg.ballRange = data.ball.range;
-    msg.cost = data.tmMyCost;
+    msg.cost = yielding ? 1e6 : data.tmMyCost;
     msg.ballPosToField = data.ball.posToField;
     msg.robotPoseToField = data.robotPoseToField;
     msg.kickDir = data.kickDir;

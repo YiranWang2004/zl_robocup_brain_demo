@@ -17,7 +17,8 @@
             <ReactiveSequence _while="!gc_play_stopped &amp;&amp; (control_state==1 || assist_kick || go_manual || assist_chase)" name="controller direct control (cs==1)" >
                 <SimpleChase _while="assist_chase" vx_limit="2.2" vy_limit="0.2" stop_dist="0.0" stop_angle="0.3" />
                 <Sequence _while="assist_kick" name="assist kick">
-                    <Kick speed_limit="1.6" min_msec_kick="1000"/>
+                    <CalcKickDir />
+                    <RLVisionKick />
                </Sequence>
             </ReactiveSequence>
 
@@ -44,7 +45,13 @@
                         <SelfLocateEnterField />
                     </ReactiveSequence>
 
-                    <ReactiveSequence _while="gc_game_sub_state_type=='NONE' &amp;&amp; !penalty_kick_active" name="normal play">
+                    <ReactiveSequence _while="own_restart_active &amp;&amp; gc_game_state=='PLAY'" name="own restart and handoff">
+                        <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
+                        <SubTree ID="Locate" _autoremap="true" />
+                        <PlayOwnRestart />
+                    </ReactiveSequence>
+
+                    <ReactiveSequence _while="gc_game_sub_state_type=='NONE' &amp;&amp; !penalty_kick_active &amp;&amp; !own_restart_active" name="normal play">
                         <ReactiveSequence _while="gc_game_state=='INITIAL'" name="stand at the field entrance position">
                             <CamScanField _while="!odom_calibrated"/>
                             <SubTree ID="CamFindAndTrackBall" _autoremap="true" _while="odom_calibrated" />

@@ -80,6 +80,23 @@ private:
 };
 
 
+class PlayOwnRestart : public StatefulActionNode
+{
+public:
+    PlayOwnRestart(const string &name, const NodeConfig &config, Brain *brain)
+        : StatefulActionNode(name, config), brain_(brain) {}
+    NodeStatus onStart() override;
+    NodeStatus onRunning() override;
+    void onHalted() override;
+
+private:
+    NodeStatus step();
+    Brain *brain_;
+    std::optional<int64_t> aimSince_;
+    bool kicked_ = false;
+};
+
+
 class CalcKickDir : public SyncActionNode 
 {
 public:
@@ -108,15 +125,6 @@ public:
     {
         return {
             InputPort<double>("chase_threshold", 1.0, "If the distance exceeds this value, execute the chase action"),
-            // 2026-11-06：以下四项原先硬编码在 StrikerDecide::tick 内，现场无法调整。
-            // 参数化后默认值保持旧口径（0.22 / 0.26 / 0 / 3000），不传则行为不变。
-            InputPort<double>("kick_dir_align", 0.22, "|kickDir - robot->ball bearing| threshold for handoff (rad)"),
-            InputPort<double>("kick_body_align", 0.26, "|kickDir - body heading| threshold for handoff (rad)"),
-            InputPort<double>("kick_range_min", 0.0, "Walking kick is blocked while ball range is above this value, leaving the ball to Adjust for fine alignment; 0 disables the guard"),
-            InputPort<double>("kick_force_msec", 3000.0, "Fallback: allow walking kick after staying in adjust for this long"),
-            // 2026-11-06：交棒要求球已基本静止。t4_kicking 是“走向静止球再起脚”的定点动作，
-            // 追着滚动的球交棒会被 zl 侧 KICK_ESCAPE_M 立刻收尾（实测 <1 s 秒退）。
-            // 设很大值（如 99）可关闭该门限；超时用于球被持续推动时放行。
             InputPort<double>("handoff_ball_speed_max", 0.35, "Max ball speed (m/s) allowed at visual-kick handoff; ball must be nearly still"),
             // 2026-11-09：超时放行也要有速度上限（否则“持续滚动的球”会被无条件交棒，模型追不上）。
             InputPort<double>("handoff_ball_speed_relax_max", 0.80, "Relaxed ball-speed cap applied when the still-timeout fires; above this the handoff is still refused"),
@@ -124,8 +132,6 @@ public:
             // 模型自动瞄门（正向 180°）后方向对齐门限失效，改判“球/门都在机前锥内 + 瞄准目标有效”。
             InputPort<double>("visual_kick_ball_front", 1.30, "Max |ball yaw| (rad) allowed at visual-kick handoff"),
             InputPort<double>("visual_kick_goal_front", 1.40, "Max |kickDir - body heading| (rad) allowed at visual-kick handoff"),
-            InputPort<bool>("visual_kick_require_goal_target", true, "Require kick_targets (goal pose synthesis) to be publishing"),
-            InputPort<bool>("visual_kick_shoot_only", true, "Only hand off to visual kick when kickType == 'shoot'"),
             InputPort<string>("decision_in", "", "Used to read the previous decision"),
             InputPort<string>("position", "offense", "offense | defense, determines the direction to kick the ball"),
             OutputPort<string>("decision_out")};
@@ -336,89 +342,26 @@ private:
     Brain *brain;
 };
 
-// Execute kick action
-class Kick : public StatefulActionNode
-{
-public:
-    Kick(const string &name, const NodeConfig &config, Brain *_brain) : StatefulActionNode(name, config), brain(_brain) {}
-
-    static PortsList providedPorts()
-    {
-        return {
-            InputPort<double>("min_msec_kick", 500, "Minimum duration for the kick action (milliseconds)"),
-            InputPort<double>("msecs_stablize", 1000, "Duration to stabilize before kicking (milliseconds)"),
-            InputPort<double>("speed_limit", 0.8, "Maximum speed for the kick action"),
-        };
-    }
-
-    NodeStatus onStart() override;
-
-    NodeStatus onRunning() override;
-
-    // callback to execute if the action was aborted by another node
-    void onHalted() override;
-
-private:
-    Brain *brain;
-    rclcpp::Time _startTime; 
-    string _state = "kick"; // stablize | kick
-    int _msecKick = 1000;    
-    double _speed; 
-    double _minRange; 
-    tuple<double, double, double> _calcSpeed();
-    // 行走击球期间保持机身对准出球方向的 vtheta（球不在正前时先转球）。
-    double _alignVtheta(double ballYaw);
-};
-
 class RLVisionKick : public StatefulActionNode
 {
 public:
-    RLVisionKick(const string &name, const NodeConfig &config, Brain *_brain) : StatefulActionNode(name, config), brain(_brain) {}
-
-    static PortsList providedPorts()
-    {
-        return {
-            InputPort<double>("max_msec_kick", 10000, "Maximum duration for the kick action (milliseconds)"),
-            InputPort<double>("min_msec_kick", 3000, "Minimum duration for the kick action (milliseconds)"),
-            InputPort<double>("range", 1.5, "Range within which the strategy is considered effective"),
-            InputPort<double>("auto_visual_kick_enable_dist_min", 0.0, "Minimum distance for enabling auto visual kick"),
-            InputPort<double>("auto_visual_kick_enable_dist_max", 4.0, "Maximum distance for enabling auto visual kick"),
-            InputPort<double>("auto_visual_kick_enable_angle", 0.785, "Angle range for enabling auto visual kick"),
-            InputPort<double>("auto_visual_kick_enable_goal_angle", 0.35, "Angle range for enabling auto visual kick towards the goal"),
-            InputPort<double>("auto_visual_kick_obstacle_dist_threshold", 1.0, "Distance threshold for obstacles during auto visual kick, if an obstacle is within this distance, auto visual kick will not be executed"),
-            InputPort<double>("auto_visual_kick_obstacle_angle_threshold", 1.744, "Angle threshold for obstacles in front during auto visual kick, if an obstacle is within this angle, auto visual kick will not be executed"),
-        };
-    }
+    RLVisionKick(const string &name, const NodeConfig &config, Brain *brain)
+        : StatefulActionNode(name, config), brain_(brain) {}
 
     NodeStatus onStart() override;
-
     NodeStatus onRunning() override;
-
     void onHalted() override;
-    
-    static rclcpp::Time getLastExitTime() { return _lastExitTime; }
-    
-    static bool isMinIntervalSatisfied(double minIntervalMsec);
+
+    static rclcpp::Time lastExitTime() { return lastExitTime_; }
 
 private:
-    Brain *brain;
-    rclcpp::Time _startTime;              // Start time of the kick action
-    rclcpp::Time _headScanStartTime;      // Start time for head scanning
-    
-    // Non-blocking deceleration state
-    bool _isDecelerating = false;         // Whether deceleration is in progress
-    bool _visionKickStarted = false;     // Whether visual kick mode has started
-    bool _pendingRobocupWalk = false;    // Whether waiting to switch to robocupWalk after deceleration
-    rclcpp::Time _decelStartTime;        // Deceleration start time
-    double _decelDurationMs = 500.0;     // Deceleration duration (milliseconds)
-    
-    // Static variable: records the last exit time of RLVisionKick to limit frequent switching
-    static rclcpp::Time _lastExitTime;
-    
-    // Helper methods
-    void recordExitTime();
-    void startDecelerate(double durationMs = 500.0);
-    bool stepDecelerate();
+    void finish();
+
+    Brain *brain_;
+    rclcpp::Time startTime_;
+    rclcpp::Time modelStart_;
+    bool started_ = false;
+    static rclcpp::Time lastExitTime_;
 };
 
 class StandStill : public StatefulActionNode

@@ -89,9 +89,9 @@ void BrainTree::init()
     REGISTER_BUILDER(Chase)
     REGISTER_BUILDER(SimpleChase)
     REGISTER_BUILDER(Adjust)
-    REGISTER_BUILDER(Kick)
     REGISTER_BUILDER(StandStill)
     REGISTER_BUILDER(CalcKickDir)
+    REGISTER_BUILDER(PlayOwnRestart)
     REGISTER_BUILDER(StrikerDecide)
     REGISTER_BUILDER(CamTrackBall)
     REGISTER_BUILDER(CamFindBall)
@@ -161,6 +161,7 @@ void BrainTree::initEntry()
     setEntry<bool>("gc_is_under_penalty", false);
     setEntry<bool>("gc_play_stopped", false);
     setEntry<int>("gc_set_play", 0);
+    setEntry<bool>("own_restart_active", false);
     setEntry<bool>("penalty_kick_active", false);
     setEntry<bool>("penalty_kick_defending", false);
 
@@ -1285,7 +1286,7 @@ NodeStatus Adjust::tick()
     // 绕球防蹭：未对准时目标半径抬到 range + backoff_margin，让机器人绕在球外一圈
     // （range=0.38 时腿尖距球仅约 3 cm，沿内圈切向绕行会把球蹭走）；对准后前压到起脚距离。
     // 取值与实测依据：docs/03_design/adjust_align_tuning.md#adjust-align
-    constexpr double ALIGN_CONE = 0.24;   // ≈13.7°，须 > StrikerDecide 的 kick_dir_align(0.22)
+    constexpr double ALIGN_CONE = 0.24;   // ≈13.7°
     // 半径随 |δ| 连续抬升（替掉硬切换）再一阶低通：δ 穿门限时半径阶跃会把 sr 打反，
     // 表现为“球没动、机器人在球前后来回走”。
     constexpr double RTARGET_TAU = 0.10;  // s，仅作噪声滤器；过大会把半径平均在 0.44 卡住前压
@@ -1305,11 +1306,8 @@ NodeStatus Adjust::tick()
     }
     double srCap = max(0.5, min(1.2, brain->brakeSpeed(max(0.0, R - rTargetSmoothed))));
     double sr = cap(R - rTargetSmoothed, srCap, -backoffSpeed); 
-    // 径向死区 5 cm：球位跳变 0.25 m 会直接变成一次满幅后退，观感是“在球前后蹭”。
-    // 进入对准锥后保证 0.12 m/s 前压：连续化半径在此处只剩 0.02 m/s，要爬 5 s 才吃掉 10 cm
-    // （贴线球分支优先级更高，会把 sr 重新压到 0）。
+    // 在起脚半径内停住，等策略接管，避免用走路动作把球顶出脚下。
     if (fabs(R - rTargetSmoothed) < 0.05) sr = 0.0;
-    if (fabs(deltaDir) < ALIGN_CONE) sr = max(sr, 0.12);
     log(format("R: %.2f, r: %.2f, rT: %.2f/%.2f, sr: %.2f", R, r, rTargetRaw, rTargetSmoothed, sr));
 
     // 贴线球保护：沿“机器人→球”推球 1.5 m 内会出线时取消径向靠近，只保留切向绕行，
@@ -1324,14 +1322,14 @@ NodeStatus Adjust::tick()
         if (uy > 1e-9)       tExit = min(tExit, (fd.width / 2.0 - bPos.y) / uy);
         else if (uy < -1e-9) tExit = min(tExit, (-fd.width / 2.0 - bPos.y) / uy);
         if (tExit < 1.5) {
-            sr = R > 0.6 ? min(sr, 0.3) : 0.;
+            sr = min(sr, R > 0.6 ? 0.3 : 0.0);
             log(format("boundary ball: tExit %.2f -> sr %.2f", tExit, sr));
         }
     }
 
     log(format("deltaDir = %.1f", deltaDir));
     // 切向速度按「弧长 / 期望绕行时间」给：大偏差自然快，小偏差降到 st_near，
-    // 不再只看球距（旧法对上 140° 起手要 4.7 s，吃穿 kick_force_msec）。
+    // 不再只看球距（旧法对上 140° 起手要 4.7 s）。
     // near_threshold 已不参与计算，保留声明仅为 XML 兼容。
     {
         constexpr double ST_ARC_TIME = 1.2;    // s，绕完当前弧长的期望时间
@@ -1431,25 +1429,23 @@ NodeStatus CalcKickDir::tick()
 
     if (thetal - thetar < crossThreshold && brain->data->ball.posToField.x > fd.circleRadius) {
         brain->data->kickType = "cross";
-        brain->data->kickDir = atan2(
-            - bPos.y,
-            fd.length/2 - fd.penaltyDist/2 - bPos.x
-        );
+        brain->data->kickTarget = {fd.length / 2 - fd.penaltyDist / 2, 0.0};
+        brain->data->kickDir = atan2(-bPos.y, brain->data->kickTarget.x - bPos.x);
     }
     else if (brain->isDefensing()) {
         brain->data->kickType = "block";
-        brain->data->kickDir = atan2(
-            bPos.y,
-            bPos.x + fd.length/2
-        );
+        const double direction = atan2(bPos.y, bPos.x + fd.length / 2);
+        brain->data->kickDir = direction;
+        brain->data->kickTarget = {bPos.x + 2.0 * cos(direction), bPos.y + 2.0 * sin(direction)};
 
     } else { 
         brain->data->kickType = "shoot";
-        brain->data->kickDir = atan2(
-            - bPos.y,
-            fd.length/2 - bPos.x
-        );
-        if (brain->data->ball.posToField.x > brain->config->fieldDimensions.length / 2) brain->data->kickDir = 0; 
+        brain->data->kickTarget = {fd.length / 2, 0.0};
+        brain->data->kickDir = atan2(-bPos.y, brain->data->kickTarget.x - bPos.x);
+        if (bPos.x > fd.length / 2) {
+            brain->data->kickDir = 0.0;
+            brain->data->kickTarget = {bPos.x + 2.0, bPos.y};
+        }
     }
 
     brain->log->log(
@@ -1461,48 +1457,36 @@ NodeStatus CalcKickDir::tick()
     return NodeStatus::SUCCESS;
 }
 
-NodeStatus StrikerDecide::tick() {
-    auto log = [=](string msg) {
-        brain->log->debug("striker_decide", msg);
-    };
+static bool kickInRange(Brain &brain)
+{
+    const double range = brain.data->ball.range;
+    return range > brain.config->get_auto_visual_kick_enable_dist_min() &&
+           range < brain.config->get_auto_visual_kick_enable_dist_max();
+}
 
+NodeStatus StrikerDecide::tick()
+{
     double chaseRangeThreshold;
     getInput("chase_threshold", chaseRangeThreshold);
-    // 2026-11-06 参数化：原先硬编码在下方 KICK_DIR_ALIGN/KICK_BODY_ALIGN 与本分支条件里，
-    // 现场只能重编 brain 才能调；现全部由 XML 传入（默认值保持旧口径，不传则行为不变）。
-    double kickDirAlign, kickBodyAlign, kickRangeMin, kickForceMsec;
-    getInput("kick_dir_align", kickDirAlign);
-    getInput("kick_body_align", kickBodyAlign);
-    getInput("kick_range_min", kickRangeMin);
-    getInput("kick_force_msec", kickForceMsec);
+
     double handoffBallSpeedMax, handoffBallStillTimeoutMs, handoffBallSpeedRelaxMax;
     getInput("handoff_ball_speed_max", handoffBallSpeedMax);
     getInput("handoff_ball_still_timeout_ms", handoffBallStillTimeoutMs);
     getInput("handoff_ball_speed_relax_max", handoffBallSpeedRelaxMax);
     double visualBallFront, visualGoalFront;
-    bool visualNeedGoalTarget, visualShootOnly;
     getInput("visual_kick_ball_front", visualBallFront);
     getInput("visual_kick_goal_front", visualGoalFront);
-    getInput("visual_kick_require_goal_target", visualNeedGoalTarget);
-    getInput("visual_kick_shoot_only", visualShootOnly);
-    string lastDecision, position;
+    string lastDecision;
     getInput("decision_in", lastDecision);
-    getInput("position", position);
 
-    // 视觉踢退出冷却：提前退出后若立刻允许再触发，会“两次踢球只隔 2~3 s”且第二发必坏。
-    // 2500 ms 拦不住“P3 秒退循环”，抬到 5000 ms；根治在 vision 的 Ball 选球策略，本条仅止血。
-    constexpr double VISUAL_KICK_COOLDOWN_MS = 5000.0;
-    static bool wasInVisualKick = false;
-    static rclcpp::Time lastVisualKickEnd;
     if (brain->data->tmImInVisualKick) {
-        wasInVisualKick = true;
-    } else if (wasInVisualKick) {
-        wasInVisualKick = false;
-        lastVisualKickEnd = brain->get_clock()->now();
+        setOutput("decision_out", "auto_visual_kick");
+        return NodeStatus::SUCCESS;
     }
+
+    const auto lastKickExit = RLVisionKick::lastExitTime();
     const bool visualKickCooling =
-        lastVisualKickEnd.nanoseconds() > 0 &&
-        brain->msecsSince(lastVisualKickEnd) < VISUAL_KICK_COOLDOWN_MS;
+        lastKickExit.nanoseconds() > 0 && brain->msecsSince(lastKickExit) < 5000.0;
 
     // 交棒前置：球必须“刚被检测到”，不能用跟踪预测的保持值——实机有 3/4 回合交棒后 adapter
     // 可见拍只有 3%~26%，模型拿零阶保持的旧球位原地迈步 3~5 s（角速度冲到 4.4 rad/s，踢完要摔）。
@@ -1559,58 +1543,21 @@ NodeStatus StrikerDecide::tick() {
         }
     }
 
-    // adjust 兜底计时的静态状态（2026-11-06）：声明点提到视觉踢早退之前，
-    // 以便在早退路径里清零——否则“上一拍是 adjust、随后交棒”时，视觉踢结束后
-    // 首拍会拿着陈旧的 adjustStart 误判超时，直接把行走踢放行。
-    static bool wasInAdjust = false;
-    static rclcpp::Time adjustStart;
-
-    // 视觉踢进行中锁存 decision，不每拍重算：t4_kicking 接管后会自己转身走向球，触发窗条件
-    // 必然失效，RLVisionKick 的 _while 判假会中途 halt（表现为“刚切模型就停”）。
-    // 退出由 RLVisionKick 的 shouldExit / onHalted 清 tmImInVisualKick 后恢复逐拍决策。
-    if (brain->data->tmImInVisualKick) {
-        wasInAdjust = false;
-        setOutput("decision_out", "auto_visual_kick");
-        return NodeStatus::SUCCESS;
-    }
-
-    double kickDir = brain->data->kickDir;
-    double dir_rb_f = brain->data->robotBallAngleToField; 
-    auto ball = brain->data->ball;
-    double ballRange = ball.range;
-    double ballYaw = ball.yawToRobot;
-    double ballX = ball.posToRobot.x;
-    double ballY = ball.posToRobot.y;
-    
-    const double goalpostMargin = 0.3; 
-    bool angleGoodForKick = brain->isAngleGood(goalpostMargin, "kick");
-
-    bool avoidPushing = brain->config->get_avoid_during_kick();
-    double kickAoSafeDist = brain->config->get_kick_ao_safe_dist();
-    bool avoidKick = avoidPushing 
-        && brain->data->robotPoseToField.x < brain->config->fieldDimensions.length / 2 - brain->config->fieldDimensions.goalAreaLength
-        && brain->distToObstacle(brain->data->ball.yawToRobot) < kickAoSafeDist;
-
-    double deltaDir = toPInPI(kickDir - dir_rb_f);
-    auto now = brain->get_clock()->now();
-    // 机身朝向门限（2026-10-29）：行走击球出球方向=机身朝向，Kick 期间只能小幅修正，
-    // 机身偏离 kickDir 过大时必须先留在 adjust 转正，否则会把球从身体侧前方推出去
-    // （表现为“侧身踢”）。0.26 rad ≈ 15°。2026-11-06 起改由 XML kick_body_align 传入。
-    const double KICK_BODY_ALIGN = kickBodyAlign;
-    const bool bodyAlignedForKick =
-        fabs(toPInPI(kickDir - brain->data->robotPoseToField.theta)) < KICK_BODY_ALIGN;
-    // 出球方向门限：t4_kicking 已删掉内部对准，出球方向 ≈ 交接瞬间“机器人→球”的方位，
-    // 必须在 brain 侧先摆到球后 kickDir 线上。0.22 rad≈12.6°，比行走击球的 reachedKickDir(0.1)
-    // 松；近距曾放宽到 0.40，结果放进一批“一交棒即进相机盲区”的回合，已回退。
-    const double KICK_DIR_ALIGN = kickDirAlign;
-    const bool dirAlignedForKick = fabs(deltaDir) < KICK_DIR_ALIGN;
-
-    // 模型自动瞄门并绕到球背门侧对齐点，方向对齐不再是出球精度门，改判可达性。
-    const bool ballInFrontCone = fabs(ball.yawToRobot) < visualBallFront;
+    const auto &ball = brain->data->ball;
+    const double ballRange = ball.range;
+    const double ballYaw = ball.yawToRobot;
+    const double kickDir = brain->data->kickDir;
+    const double dir_rb_f = brain->data->robotBallAngleToField;
+    const double deltaDir = toPInPI(kickDir - dir_rb_f);
+    const bool angleGoodForKick = brain->isAngleGood(0.3, "kick");
+    const bool ballInFrontCone = fabs(ballYaw) < visualBallFront;
     const bool goalInFrontCone =
         fabs(toPInPI(kickDir - brain->data->robotPoseToField.theta)) < visualGoalFront;
-    const bool goalTargetOk = !visualNeedGoalTarget || brain->client->kickTargetsActive();
-    const bool shootOnlyOk = !visualShootOnly || brain->data->kickType == "shoot";
+    const bool avoidKick = brain->config->get_avoid_during_kick() &&
+        brain->data->robotPoseToField.x < brain->config->fieldDimensions.length / 2 -
+            brain->config->fieldDimensions.goalAreaLength &&
+        brain->distToObstacle(ballYaw) < brain->config->get_kick_ao_safe_dist();
+    const auto now = brain->now();
 
     // 球静止判定：超时（handoff_ball_still_timeout_ms）的目的是“球被对手推着走时不要永远
     // 不交棒”，但无条件放行会交出快速滚动的球（实测 6 次轻踢里 3 次是超时放行的 1~3.3 m/s），
@@ -1631,32 +1578,10 @@ NodeStatus StrikerDecide::tick() {
         ballStillWaiting && brain->msecsSince(ballStillStart) > handoffBallStillTimeoutMs;
     const bool ballStillReady = ballStill || (ballStillTimedOut && ballSlowEnoughRelaxed);
 
-    // adjust 兜底计时：窗内（0.4~1.0）的拍子留给 Adjust 绕位，否则 Kick 一 RUNNING 就冻结本
-    // 节点 1~4.8 s、窗口机会全部流失；贴线球让 dirAlign 永不收敛时按 kick_force_msec 放行行走踢
-    // （仍要求 bodyAlignedForKick，不会侧身推球）。
-    const bool adjustTimedOut =
-        wasInAdjust && brain->msecsSince(adjustStart) > kickForceMsec;
-
-    log(format("ballRange: %.2f, ballYaw: %.2f, ballX:%.2f, ballY: %.2f kickDir: %.2f, dir_rb_f: %.2f, deltaDir: %.2f, angleGoodForKick: %d, dirAlign: %d, bodyAlign: %d, ballFront: %d, goalFront: %d, fresh: %d, cooling: %d",
-        ballRange, ballYaw, ballX, ballY, kickDir, dir_rb_f, deltaDir, angleGoodForKick,
-        dirAlignedForKick, bodyAlignedForKick, ballInFrontCone, goalInFrontCone,
-        ballFreshForHandoff, visualKickCooling));
-    auto dt = brain->msecsSince(timeLastTick);
-    bool reachedKickDir = 
-        deltaDir * lastDeltaDir <= 0 
-        && fabs(deltaDir) < M_PI / 6
-        && dt < 100;
-    reachedKickDir = reachedKickDir || fabs(deltaDir) < 0.1;
-    timeLastTick = now;
-    lastDeltaDir = deltaDir;
-
-    string newDecision;
-    bool iKnowBallPos = brain->tree->getEntry<bool>("ball_location_known");
-    bool tmBallPosReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
-    // 球位来源刚在 LOCAL/TM 之间切换（两套场系差 0.7~1.4 m）：短暂禁踢，让位置先稳定。
-    // 被拒的回合会落到 adjust 继续绕球，保护窗（默认 150 ms）过后自动恢复。
+    const bool iKnowBallPos = brain->tree->getEntry<bool>("ball_location_known");
+    const bool tmBallPosReliable = brain->tree->getEntry<bool>("tm_ball_pos_reliable");
     const bool ballSrcGuard = brain->tree->getEntry<bool>("ball_src_guard");
-    // 起脚前队友门：最近队友挡在出球方向上时把 kick/cross/auto_visual_kick 降级为 adjust。
+    // 起脚前队友门：最近队友挡在出球方向上时继续绕球。
     // 门限 0.8 m / ±60°（偏角大说明队友不在出球线上，不必拦）；拦超过 TM_KICK_BLOCK_MAX_MS
     // 放行，避免队友倒地卡在出球线上时整轮球权作废。
     int blockTmIdx = -1;
@@ -1676,137 +1601,42 @@ NodeStatus StrikerDecide::tick() {
         brain->log->log("striker_decide", format("kick blocked by teammate: P%d at %.2f m in kickDir cone, hold=%d blockedMs=%.0f",
             blockTmIdx + 1, blockTmDist, kickHeldByTeammate ? 1 : 0, brain->msecsSince(kickBlockStart)));
     }
-    // 贴身可踢预判（复用原 kick 分支条件，仅用于 GK 区特判；isFreekickKickingOff 的
-    // 状态清理仍只在真正进入 kick 分支时执行）
-    bool canKickNow =
-        (
-            (angleGoodForKick && !brain->data->isFreekickKickingOff) 
-            || reachedKickDir
-        )
-        && brain->data->ballDetected
-        && fabs(brain->data->ball.yawToRobot) < M_PI / 2.
-        && !avoidKick
-        && ball.range < 1.5
-        && !ballSrcGuard
-        && !kickHeldByTeammate;
-    // GK 管辖区（与 GoalieDecide 后场线一致：球 x < -L/2+penaltyAreaLength+1.0，成年场 x<-3.0）：
-    // 球进入自家后场后由 GK 负责清球，前锋（含 lead）不再上抢——只在已贴身（range<1.0）可踢时
-    // 顺路把球踢出（清球），否则转 assist 退到中场接应，避免"门将和前锋都去追球"把全队吸回门前。
-    auto fd = brain->config->fieldDimensions;
-    bool ballInGkZone = brain->data->ball.posToField.x < -fd.length / 2.0 + fd.penaltyAreaLength + 1.0;
-    if (!(iKnowBallPos || tmBallPosReliable))
-    {
-        newDecision = "find";
-    } else if (
-                brain->config->get_enable_auto_visual_kick() &&
-                !ballSrcGuard &&
-                brain->data->tmImLead && 
-                brain->data->tmMyCostRank == 0 && 
-                !brain->tree->getEntry<bool>("ball_out") && 
-                brain->data->lose_ball == false &&
-                brain->data->tmMyCost < 7.0 &&
-                // 球/门都在机前锥内 + 瞄准目标有效 + 仅射门场景交棒（模型只朝门踢）。
-                ballInFrontCone &&
-                goalInFrontCone &&
-                goalTargetOk &&
-                shootOnlyOk &&
-                ballFreshForHandoff &&
-                // 队友挡在出球方向时不交棒（交出去模型会径直走向球并从队友身上过）
-                !kickHeldByTeammate &&
-                // 球已基本静止才交棒：t4_kicking 追滚动的球必被 zl 侧 ESCAPE 收尾（<1 s 秒退）。
-                ballStillReady &&
-                !visualKickCooling &&
-                brain->data->ball.range < brain->config->get_auto_visual_kick_enable_dist_max() &&
-                brain->data->ball.range > brain->config->get_auto_visual_kick_enable_dist_min() &&
-                brain->data->ball.posToField.x > brain->config->fieldDimensions.length / 2 - 14.3 &&
-                fabs(brain->data->ball.posToField.y) < 5 &&
-                brain->data->robotPoseToField.x > brain->config->fieldDimensions.length / 2 - 14.3 &&
-                fabs(brain->data->robotPoseToField.y) < 5 
-            ) {
-        // GK 管辖区内禁用视觉踢：球在自家后场时前锋让位给 GK，视觉踢（1.5~7s 霸球动作）会把前锋
-        // 钉在门前与 GK 抢球；让位后退中场，若已贴身则走下面的 GK 区踢球分支顺路清球
-        if (ballInGkZone) {
-            newDecision = "assist";
-        } else {
-            newDecision = "auto_visual_kick";
-            brain->data->tmImInVisualKick = true;
-        }
-    } else if (!brain->data->tmImLead) {
-        newDecision = "assist";
-    } else if (ballInGkZone) {
-        // GK 管辖区：先与 GK 做球权仲裁——读其通信球距，若 GK 明显更近（近 0.3m 以上）则让 GK 清球；
-        // 否则已贴身可踢则顺路清球，不然让位退中场接应（不进 chase、不与 GK 抢球）
-        bool gkOnBall = false;
-        for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
-            if (i == brain->config->get_player_id() - 1) continue;
-            auto &tm = brain->data->tmStatus[i];
-            if (tm.role != "goal_keeper" || !tm.isAlive || !tm.ballDetected) continue;
-            if (brain->msecsSince(tm.timeLastCom) > 1000) continue; // 消息过期视为失联，不为其让位
-            if (tm.ballRange < ball.range - 0.3) {
+    const auto &field = brain->config->fieldDimensions;
+    const bool ballInGkZone =
+        ball.posToField.x < -field.length / 2.0 + field.penaltyAreaLength + 1.0;
+    bool gkOnBall = false;
+    if (ballInGkZone) {
+        for (const auto &teammate : brain->data->tmStatus) {
+            if (teammate.role == "goal_keeper" && teammate.isAlive && teammate.ballDetected &&
+                brain->msecsSince(teammate.timeLastCom) <= 1000 &&
+                teammate.ballRange < ballRange - 0.3) {
                 gkOnBall = true;
                 break;
             }
         }
-        if (canKickNow && ball.range < 1.0 && !gkOnBall) {
-            if (brain->data->kickType == "cross") newDecision = "cross";
-            else newDecision = "kick";
-            brain->data->isFreekickKickingOff = false;
-        } else {
-            newDecision = "assist";
-        }
-    } else if (ballRange > chaseRangeThreshold * (lastDecision == "chase" ? 0.9 : 1.0))
-    {
-        newDecision = "chase";
-    } else if (
-        (
-            (angleGoodForKick && !brain->data->isFreekickKickingOff) 
-            || reachedKickDir
-        )
-        && brain->data->ballDetected
-        && fabs(brain->data->ball.yawToRobot) < M_PI / 2.
-        && !avoidKick
-        && bodyAlignedForKick
-        && !ballSrcGuard
-        && !kickHeldByTeammate
-        && ball.range < 1.5
-        // 行走踢不得抢跑：Kick 分支无 dirAlign 也无距离下限时，“球距还在视觉踢窗口内、只是方位
-        // 没对上”的拍子会立刻转 kick，一 RUNNING 就冻结本节点 1~4.8 s。故 range ≥ kick_range_min
-        // 时强制留在 adjust 绕位，直到对准或兜底超时；kick_range_min=0 退回旧行为。
-        && (ball.range < kickRangeMin || adjustTimedOut)
-    ) {
-        if (brain->data->kickType == "cross") newDecision = "cross";
-        else newDecision = "kick";      
-        brain->data->isFreekickKickingOff = false; 
     }
-    else
-    {
+
+    const bool canKick = brain->config->get_enable_auto_visual_kick() &&
+        brain->data->tmMyCostRank == 0 && brain->data->tmMyCost < 7.0 &&
+        !brain->tree->getEntry<bool>("ball_out") && !brain->data->lose_ball &&
+        !ballSrcGuard && !kickHeldByTeammate && !visualKickCooling && !avoidKick &&
+        ballInFrontCone && goalInFrontCone && brain->client->kickTargetsActive() &&
+        ballFreshForHandoff && ballStillReady && kickInRange(*brain);
+
+    string newDecision;
+    if (!(iKnowBallPos || tmBallPosReliable)) {
+        newDecision = "find";
+    } else if (!brain->data->tmImLead || (ballInGkZone && (gkOnBall || ballRange >= 1.0))) {
+        newDecision = "assist";
+    } else if (canKick) {
+        newDecision = "auto_visual_kick";
+        brain->data->isFreekickKickingOff = false;
+    } else if (ballRange > chaseRangeThreshold * (lastDecision == "chase" ? 0.9 : 1.0)) {
+        newDecision = "chase";
+    } else {
         newDecision = "adjust";
     }
-
     setOutput("decision_out", newDecision);
-
-    // 兜底放行必须留痕（2026-11-06）：否则现场无法区分“正常贴脸起脚”与“绕位超时
-    // 被强制放行”——两者需要完全相反的调参方向（前者正常，后者要考虑抬 kick_force_msec
-    // 或改 dirAlign）。必须用 log->log 而非 log->debug，后者不落盘。
-    if ((newDecision == "kick" || newDecision == "cross") &&
-        adjustTimedOut && ball.range >= kickRangeMin) {
-        brain->log->log(
-            "striker_decide",
-            format("walking kick forced by adjust timeout: ballRange=%.2f adjustMs=%.0f dirAlign=%d bodyAlign=%d thr_dir=%.2f",
-                   ball.range, brain->msecsSince(adjustStart),
-                   dirAlignedForKick, bodyAlignedForKick, kickDirAlign));
-    }
-
-    // adjust 兜底计时：只在决策连续为 adjust 期间累计，进入其它分支立即清零。
-    // 必须在 newDecision 定案之后更新，本拍用到的 adjustTimedOut 取自上一拍的状态。
-    if (newDecision == "adjust") {
-        if (!wasInAdjust) {
-            wasInAdjust = true;
-            adjustStart = now;
-        }
-    } else {
-        wasInAdjust = false;
-    }
 
     // P4：交棒瞬间打一行 INFO（每次交棒一行）。debug 全关时 striker_decide 看不到，
     // 这行专门用来定位“brain 与 adapter 球源不一致”（实测出现过 brain 侧≤1 m、
@@ -1814,9 +1644,8 @@ NodeStatus StrikerDecide::tick() {
     if (newDecision == "auto_visual_kick" && lastDecision != "auto_visual_kick") {
         brain->log->log(
             "striker_decide",
-            format("visual kick handoff: ballRange=%.2f ballAge=%.0fms deltaDir=%.2f ballYaw=%.2f ballFront=%d goalFront=%d target=%d shootOnly=%d fresh=%d ballSpeed=%.2f still=%d stillReady=%d relaxOK=%d cooling=%d cost=%.1f window=[%.2f,%.2f]",
+            format("visual kick handoff: ballRange=%.2f ballAge=%.0fms deltaDir=%.2f ballYaw=%.2f ballFront=%d goalFront=%d fresh=%d ballSpeed=%.2f still=%d stillReady=%d relaxOK=%d cooling=%d cost=%.1f window=[%.2f,%.2f]",
                    ballRange, ballAgeMs, deltaDir, ballYaw, ballInFrontCone, goalInFrontCone,
-                   goalTargetOk, shootOnlyOk,
                    ballFreshForHandoff, ballSpeedEst, ballStill, ballStillReady,
                    ballSlowEnoughRelaxed, visualKickCooling,
                    brain->data->tmMyCost,
@@ -1849,6 +1678,11 @@ NodeStatus StrikerDecide::tick() {
 NodeStatus GoalieDecide::tick()
 {
 
+    if (brain->data->tmImInVisualKick) {
+        setOutput("decision_out", "kick");
+        return NodeStatus::SUCCESS;
+    }
+
     double chaseRangeThreshold;
     getInput("chase_threshold", chaseRangeThreshold);
     double closeThreshold;
@@ -1857,17 +1691,16 @@ NodeStatus GoalieDecide::tick()
     getInput("decision_in", lastDecision);
 
     double kickDir = atan2(brain->data->ball.posToField.y, brain->data->ball.posToField.x + brain->config->fieldDimensions.length / 2);
-    double dir_rb_f = brain->data->robotBallAngleToField;
-    auto goalPostAngles = brain->getGoalPostAngles(0.3);
-    double theta_l = goalPostAngles[0]; 
-    double theta_r = goalPostAngles[1]; 
-    bool angleIsGood = (dir_rb_f > -M_PI / 2 && dir_rb_f < M_PI / 2);
-    double ballRange = brain->data->ball.range;
-    double ballYaw = brain->data->ball.yawToRobot;
-    // 机体系朝向门限：球相对机头方位角过大时不允许进入 kick（先由 Adjust 转正）。
-    // 原 angleIsGood 只看“球在场地图守门员哪一侧”，与机身朝向无关且几乎恒真；
-    // 取 1.0 rad（约 57°）与 sim 行走击球 75° 弧留出收敛余量。
-    bool facingBallForKick = fabs(ballYaw) < 1.0;
+    const auto &ball = brain->data->ball;
+    brain->data->kickDir = kickDir;
+    brain->data->kickTarget = {ball.posToField.x + 2.0 * cos(kickDir),
+                              ball.posToField.y + 2.0 * sin(kickDir)};
+    const double dir_rb_f = brain->data->robotBallAngleToField;
+    const bool angleIsGood = fabs(dir_rb_f) < M_PI / 2;
+    const double ballRange = ball.range;
+    const double ballYaw = ball.yawToRobot;
+    const bool facingKick = fabs(ballYaw) < 1.0 &&
+        fabs(toPInPI(kickDir - brain->data->robotPoseToField.theta)) < 1.40;
 
     string newDecision;
     // 出击范围：只有球进入己方罚球区纵深（x < -L/2 + penaltyAreaLength）时才允许离开站位点出击，
@@ -1936,7 +1769,14 @@ NodeStatus GoalieDecide::tick()
         // 等前锋把球清出后由中场接应位接手；GK 明显更近（近 0.3m 以上）时才接手清球
         newDecision = "hold";
     }
-    else if (angleIsGood && facingBallForKick)
+    else if (angleIsGood && facingKick && kickInRange(*brain) &&
+             brain->config->get_enable_auto_visual_kick() && brain->client->kickTargetsActive() &&
+             brain->data->ballDetected && ballAgeMs <= 200.0 &&
+             !brain->tree->getEntry<bool>("ball_src_guard") &&
+             (!ballVelValid || std::hypot(ballVelX, ballVelY) < 0.35) &&
+             !brain->isTeammateBlockingKick(0.8, 1.05) &&
+             (RLVisionKick::lastExitTime().nanoseconds() == 0 ||
+              brain->msecsSince(RLVisionKick::lastExitTime()) >= 5000.0))
     {
         newDecision = "kick";
     }
@@ -1982,420 +1822,70 @@ NodeStatus GoalieDecide::tick()
     return NodeStatus::SUCCESS;
 }
 
-// 起脚前队友门兜底：decision 层的降级只能挡“还没进 kick”的拍子，队友可能在 Kick 已
-// RUNNING 后才走过来。被挡时不下发推进，改侧向切出让对方先过；返回 true 表示已自行下发。
-static bool kickBlockedByTeammate(Brain *brain) {
-    int blockIdx = -1;
-    double blockDist = 0.0;
-    static bool wasBlocked = false;
-    static rclcpp::Time blockStart = brain->get_clock()->now();
-    if (!brain->isTeammateBlockingKick(0.8, 1.05, &blockIdx, &blockDist)) {
-        wasBlocked = false;
-        return false;
-    }
-    if (!wasBlocked) {
-        wasBlocked = true;
-        blockStart = brain->get_clock()->now();
-    }
-    // 卡死兜底：拦超过 2.5 s 就放行（与 StrikerDecide 里的降级门限同步），
-    // 否则队友倒地/卡在出球线上会把本节点一直拦到超时，一次也踢不出去
-    constexpr double MAX_BLOCK_MS = 2500.0;
-    if (brain->msecsSince(blockStart) > MAX_BLOCK_MS) return false;
-
-    double cutVx = 0, cutVy = 0, cutVtheta = 0;
-    if (brain->calcTeammateSeparationVelocity(cutVx, cutVy, cutVtheta, 1.2, 0.6, brain->data->kickDir)) {
-        brain->client->setVelocity(cutVx, cutVy, cutVtheta);
-    } else {
-        brain->client->setVelocity(0, 0, 0);
-    }
-    // 1 Hz INFO 留证：现场要能区分“没起脚”与“被队友挡住”
-    static rclcpp::Time lastLog = brain->get_clock()->now();
-    if (brain->msecsSince(lastLog) > 1000) {
-        lastLog = brain->get_clock()->now();
-        RCLCPP_INFO(brain->get_logger(), "[kick_block] teammate P%d at %.2f m blocks kickDir, side-step vx=%.2f vy=%.2f ball=%.2f m",
-            blockIdx + 1, blockDist, cutVx, cutVy, brain->data->ball.range);
-    }
-    return true;
-}
-
-tuple<double, double, double> Kick::_calcSpeed() {
-    double vx, vy, msecKick;
-
-
-    double vxLimit, vyLimit;
-    getInput("vx_limit", vxLimit);
-    getInput("vy_limit", vyLimit);
-    int minMSecKick;
-    getInput("min_msec_kick", minMSecKick);
-    double vxFactor = brain->config->get_vx_factor();   
-    double yawOffset = brain->config->get_yaw_offset(); 
-
-
-    double adjustedYaw = brain->data->ball.yawToRobot + yawOffset;
-    double tx = cos(adjustedYaw) * brain->data->ball.range; 
-    double ty = sin(adjustedYaw) * brain->data->ball.range;
-
-    if (fabs(ty) < 0.01 && fabs(adjustedYaw) < 0.01)
-    { 
-        vx = vxLimit;
-        vy = 0.0;
-    }
-    else
-    { 
-        vy = ty > 0 ? vyLimit : -vyLimit;
-        vx = vy / ty * tx * vxFactor;
-        if (fabs(vx) > vxLimit)
-        {
-            vy *= vxLimit / vx;
-            vx = vxLimit;
-        }
-    }
-
-
-    double speed = norm(vx, vy);
-    msecKick = speed > 1e-5 ? minMSecKick + static_cast<int>(brain->data->ball.range / speed * 1000) : minMSecKick;
-    
-    return make_tuple(vx, vy, msecKick);
-}
-
-double Kick::_alignVtheta(double ballYaw)
-{
-    // 行走击球的出球方向 = 机身朝向：球不在正前锥内先转球；在正前锥内让机身对准 kickDir。
-    // 转向取 PD（D 作用在 odom 实测角速度上）：纯 P + 执行滞后会 vθ 左右摆 → ballYaw 穿零 →
-    // crabWalk 按 sin(ballYaw) 分解出左右翻转的 vy。两分支目标量不同，各用独立 YawCtrlState。
-    constexpr double BALL_FRONT_CONE = 0.35;  // rad ≈ 20°
-    constexpr double VT_LIMIT = 0.8;          // rad/s
-    constexpr double VT_GAIN = 1.5;
-    static YawCtrlState stKickBall;
-    static YawCtrlState stKickDir;
-    if (fabs(ballYaw) > BALL_FRONT_CONE) {
-        return yawControl(brain, ballYaw, stKickBall, VT_LIMIT, VT_GAIN, 0.0);
-    }
-    const double bodyErr = toPInPI(brain->data->kickDir - brain->data->robotPoseToField.theta);
-    return yawControl(brain, bodyErr, stKickDir, VT_LIMIT, VT_GAIN, 0.0);
-}
-
-// 推球前的“先对准再推”闸：球偏在侧前方时直接 crabWalk 会变成“侧着推”（|vy|>|vx|），
-// 球越推越偏。本闸在 |ballYaw| > 0.45 且未贴脚（range > 0.25）时只转不走，转到 0.30 以内
-// 再推进（双门限留回差）；返回 true 表示本拍已自行下发速度，调用方不要再 crabWalk。
-static bool kickAimOnly(Brain *brain, double ballRange, double ballYaw) {
-    constexpr double AIM_ENTER = 0.45;  // rad ≈26°，超过这个偏差才开始“只转不走”
-    constexpr double AIM_EXIT = 0.30;   // rad ≈17°，转到这个以内才恢复推进（留回差防抖）
-    constexpr double FOOT_RANGE = 0.25; // m，贴脚时 ballYaw 已在相机盲区，不可信
-    if (ballRange <= FOOT_RANGE) return false;
-    // 进出用不同门限：ballYaw 会在门限附近抖，单门限会造成“推一拍、停一拍”的顿挫
-    static bool aiming = false;
-    if (!aiming && fabs(ballYaw) > AIM_ENTER) aiming = true;
-    else if (aiming && fabs(ballYaw) < AIM_EXIT) aiming = false;
-    if (!aiming) return false;
-    constexpr double VT_LIMIT = 0.8;
-    constexpr double VT_GAIN = 1.5;
-    static YawCtrlState stKickAim;
-    const double vtheta = yawControl(brain, ballYaw, stKickAim, VT_LIMIT, VT_GAIN, 0.0);
-    brain->client->setVelocity(0.0, 0.0, vtheta); // 驻停转向：不平移，只把球摆到正前
-    static rclcpp::Time lastAimLog = brain->get_clock()->now();
-    if (brain->msecsSince(lastAimLog) > 1000) {
-        lastAimLog = brain->get_clock()->now();
-        brain->log->log("Kick", format("aim first: ballYaw=%.2f range=%.2f vtheta=%.2f", ballYaw, ballRange, vtheta));
-    }
-    return true;
-}
-
-NodeStatus Kick::onStart()
-{
-    _minRange = brain->data->ball.range;
-    _speed = 0.5;
-    _startTime = brain->get_clock()->now();
-
-    // 起脚前队友门兜底：队友挡在出球方向时本拍不推进，改侧向切出（见 kickBlockedByTeammate）
-    if (kickBlockedByTeammate(brain)) return NodeStatus::RUNNING;
-
-    bool avoidPushing = brain->config->get_avoid_during_kick();
-    double kickAoSafeDist = brain->config->get_kick_ao_safe_dist();
-    string role = brain->tree->getEntry<string>("player_role");
-    if (
-        avoidPushing
-        && (role != "goal_keeper")
-        && brain->data->robotPoseToField.x < brain->config->fieldDimensions.length / 2 - brain->config->fieldDimensions.goalAreaLength
-        && brain->distToObstacle(brain->data->ball.yawToRobot) < kickAoSafeDist
-    ) {
-        brain->client->setVelocity(-0.1, 0, 0);
-        return NodeStatus::SUCCESS;
-    }
-
-    // Publish movement command
-    // 贴脚（range ≤ 0.25 m，相机盲区、ballYaw 不可信）→ 纯前推，vtheta 只对 kickDir。
-    // 未贴脚但球偏在侧前方 → 先驻停转向（kickAimOnly），不要边推边转把球带歪。
-    const double ballRangeNow = brain->data->ball.range;
-    const double ballYawNow = brain->data->ball.yawToRobot;
-    const double pushAngle = (ballRangeNow <= 0.25) ? 0.0 : ballYawNow;
-    if (role != "goal_keeper" && kickAimOnly(brain, ballRangeNow, ballYawNow)) {
-        return NodeStatus::RUNNING;
-    }
-    if (role == "goal_keeper") {
-        // 守门员：推进中保持机身转向球（行走击球出球方向=机身朝向，
-        // 只平移不转向会造成侧身横移蹭球、出球方向失控）
-        double vtheta = cap(pushAngle * 1.5, 0.8, -0.8);
-        brain->client->crabWalk(pushAngle, _speed, vtheta);
-    } else {
-        brain->client->crabWalk(pushAngle, _speed, _alignVtheta(pushAngle));
-    }
-    return NodeStatus::RUNNING;
-}
-
-NodeStatus Kick::onRunning()
-{
-    bool enableAbort = brain->config->get_abort_kick_when_ball_moved();
-    auto ballRange = brain->data->ball.range;
-    const double ballAgeMs = brain->msecsSince(brain->data->ball.timePoint);
-    // 行走踢本身就是“推着球走”，球被推开 0.3 m 属于正常推进，原阈值会把
-    // 一次连续推球切成多段“点刹”（实测 58 次 abort 中 42 次由它触发，
-    // 11 次间隔 <1 s）。放宽到 0.6 m；真丢球仍由下面的球龄判据兜底。
-    const double MOVE_RANGE_THRESHOLD = 0.6;
-    // 近距推球（球在脚下 <0.6 m）：球被自身遮挡或滑出画面是常态，“新鲜”窗放宽到 500 ms，
-    // 避免把短暂看不见误判成丢球（这里是 Kick abort 的主要来源）；远端仍用 kBallFreshMs。
-    const double NEAR_BALL_RANGE_M = 0.6;
-    const double NEAR_BALL_FRESH_MS = 500.0;
-    const double ballFreshMs = (ballRange < NEAR_BALL_RANGE_M) ? NEAR_BALL_FRESH_MS : Brain::kBallFreshMs;
-    const bool ballLost = ballAgeMs > ballFreshMs;
-    const bool ballMoved = brain->data->ballDetected && ballRange - _minRange > MOVE_RANGE_THRESHOLD;
-    if (
-        enableAbort 
-        && (
-            ballMoved
-            || ballLost 
-        )
-    ) {
-        // 两类中止分开记：kicked away 是正常结束（球被推/踢出脚下），
-        // lost 才是需要关注的“看不见球”。日志分流便于统计。
-        if (ballMoved) {
-            brain->log->warn("Kick", format("ball kicked away (range %.2f -> %.2f, moved %.2fm), end kick",
-                                            _minRange, ballRange, ballRange - _minRange));
-        } else {
-            brain->log->warn("Kick", format("ball lost (age=%.0fms > %.0fms, range=%.2f), abort kick",
-                                            ballAgeMs, ballFreshMs, ballRange));
-        }
-        brain->client->setVelocity(0, 0, 0);
-        return NodeStatus::SUCCESS;
-    }
-
-
-    if (ballRange < _minRange) _minRange = ballRange;    
-
-    
-    bool avoidPushing = brain->config->get_avoid_during_kick();
-    double kickAoSafeDist = brain->config->get_kick_ao_safe_dist();
-    if (
-        avoidPushing
-        && brain->data->robotPoseToField.x < brain->config->fieldDimensions.length / 2 - brain->config->fieldDimensions.goalAreaLength
-        && brain->distToObstacle(brain->data->ball.yawToRobot) < kickAoSafeDist
-    ) {
-        brain->client->setVelocity(-0.1, 0, 0);
-        return NodeStatus::SUCCESS;
-    }
-
-
-    double msecs = getInput<double>("min_msec_kick").value();
-    double speed = getInput<double>("speed_limit").value();
-    msecs = msecs + brain->data->ball.range / speed * 1000;
-    if (brain->msecsSince(_startTime) > msecs) { 
-        brain->client->setVelocity(0, 0, 0);
-        return NodeStatus::SUCCESS;
-    }
-
-    // 起脚前队友门兜底（放在超时判定之后：被队友堵住也照常到时结束，不把 Kick 钉死）
-    if (kickBlockedByTeammate(brain)) return NodeStatus::RUNNING;
-
-
-    if (brain->data->ballDetected && ballAgeMs <= ballFreshMs) {
-        const double ballYawNow = brain->data->ball.yawToRobot;
-        const double ballRangeNow = brain->data->ball.range;
-        const string role = brain->tree->getEntry<string>("player_role");
-        // 贴脚（≤ 0.25 m，相机盲区、ballYaw 不可信）→ 纯前推，vtheta 只对 kickDir；
-        // 未贴脚但球偏在侧前方 → 先驻停转向，摆正后再推（见 kickAimOnly）。
-        const double pushAngle = (ballRangeNow <= 0.25) ? 0.0 : ballYawNow;
-        if (role != "goal_keeper" && kickAimOnly(brain, ballRangeNow, ballYawNow)) {
-            return NodeStatus::RUNNING;
-        }
-        double speed = getInput<double>("speed_limit").value();
-        _speed += 0.1; 
-        speed = min(speed, _speed);
-        if (role == "goal_keeper") {
-            // 守门员：推进中逐 tick 跟踪球方位保持转向（同上）
-            double vtheta = cap(pushAngle * 1.5, 0.8, -0.8);
-            brain->client->crabWalk(pushAngle, speed, vtheta);
-        } else {
-            double vtheta = _alignVtheta(pushAngle);
-            static uint64_t align_log_cnt = 0;
-            if (++align_log_cnt % 10 == 0) {
-                const double bodyErr =
-                    toPInPI(brain->data->kickDir - brain->data->robotPoseToField.theta);
-                brain->log->log("Kick", format("align bodyErr=%.2f ballYaw=%.2f vtheta=%.2f range=%.2f",
-                                               bodyErr, ballYawNow, vtheta, ballRange));
-            }
-            brain->client->crabWalk(pushAngle, speed, vtheta);
-        }
-    } else if (ballAgeMs > ballFreshMs) {
-        // 球已看不见（被踢走 / 被腿遮挡超过当前窗口：近距 500 ms、远端 300 ms）：原实现没有 else，
-        // 会沿用上一条 crabWalk 速度继续推空，表现为“以为球还在脚下继续顶”。
-        brain->log->warn("Kick", format("ball lost (age=%.0fms), stop push kick", ballAgeMs));
-        brain->client->setVelocity(0, 0, 0);
-        return NodeStatus::SUCCESS;
-    }
-
-    return NodeStatus::RUNNING;
-}
-
-void Kick::onHalted()
-{
-    _startTime -= rclcpp::Duration(100, 0);
-}
-
-
-// Static variable definition
-rclcpp::Time RLVisionKick::_lastExitTime = rclcpp::Time(0, 0, RCL_ROS_TIME);
+rclcpp::Time RLVisionKick::lastExitTime_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
 
 NodeStatus RLVisionKick::onStart()
 {
-    _startTime = brain->get_clock()->now();
-    _isDecelerating = false;
-    _visionKickStarted = false;
-    _pendingRobocupWalk = false;
-    
-    // Start deceleration
-    startDecelerate(500.0);
-    stepDecelerate();
-    
+    startTime_ = brain_->now();
+    started_ = false;
+    const auto &target = brain_->data->kickTarget;
+    if (!brain_->client->prepareKick({target.x, target.y, brain_->data->kickDir})) {
+        return NodeStatus::FAILURE;
+    }
+    brain_->data->tmImInVisualKick = true;
+    brain_->client->setVelocity(0.0, 0.0, 0.0);
     return NodeStatus::RUNNING;
 }
 
 NodeStatus RLVisionKick::onRunning()
 {
-    // Check exit flag
-    if (brain->data->shouldExitRLVisionKick) {
-        brain->data->shouldExitRLVisionKick = false;
-        brain->data->tmImInVisualKick = false;
-        recordExitTime();
+    const auto &data = *brain_->data;
+    if (data.shouldExitRLVisionKick || brain_->tree->getEntry<bool>("ball_out") ||
+        brain_->tree->getEntry<bool>("gc_play_stopped") || brain_->tree->getEntry<bool>("gc_is_under_penalty")) {
+        finish();
         return NodeStatus::SUCCESS;
     }
-    
-    // Handle deceleration phase
-    if (_isDecelerating) {
-        stepDecelerate();
-        
-        if (!_isDecelerating) {
-            // Deceleration completed
-            if (_pendingRobocupWalk) {
-                brain->client->robocupWalk();
-                _pendingRobocupWalk = false;
-                // 防御：任何返回 SUCCESS 的出口都不得留下“视觉踢进行中”标志。
-                brain->data->tmImInVisualKick = false;
-                return NodeStatus::SUCCESS;
-            } else if (!_visionKickStarted) {
-                // Start vision kick after deceleration
-                if (brain->client->RLVisionKick() != 0) {
-                    // 位姿未就绪时必须结束本次启动尝试，不能标记成已经在踢球。
-                    brain->data->tmImInVisualKick = false;
-                    recordExitTime();
-                    return NodeStatus::FAILURE;
-                }
-                _headScanStartTime = brain->get_clock()->now();
-                _visionKickStarted = true;
-            }
+    if (!started_) {
+        brain_->client->setVelocity(0.0, 0.0, 0.0);
+        if (brain_->msecsSince(startTime_) < 500.0) return NodeStatus::RUNNING;
+        const bool fresh = data.ballDetected && brain_->msecsSince(data.ball.timePoint) <= 200.0;
+        if (!fresh || !kickInRange(*brain_) || brain_->tree->getEntry<bool>("ball_src_guard") ||
+            !brain_->client->startKick()) {
+            finish();
+            return NodeStatus::FAILURE;
         }
-        return NodeStatus::RUNNING;
-    }
-    
-    if (_visionKickStarted) {
-        // 踢球前的两段低头，优先级高于追球/扫描（否则会被 CamTrackBall 的 100 ms 更新抹掉）；
-        // minHold 取两段各自的时长，防止另一来源在两段之间插队造成反复。
-        double headMsec = brain->msecsSince(_headScanStartTime);
-        if (headMsec < 300.0) {
-            brain->client->requestHead(HeadSource::VisionKick, 0.4, 0.0, 300.0);
-        } else if (headMsec < 550.0) {
-            brain->client->requestHead(HeadSource::VisionKick, 0.7, 0.0, 250.0);
-        }
-    }
-
-    // Check exit conditions
-    double elapsed = brain->msecsSince(_startTime);
-    double minMsecKick = getInput<double>("min_msec_kick").value();
-    double maxMsecKick = getInput<double>("max_msec_kick").value();
-    
-    // Check if ball is too far or cost is too high
-    // 退出条件里的“球已飞远”阈值：视觉踢把球踢到 2 m 以外即交还决策层。原值 5.0 m 在实机
-    // 几乎不可达（典型踢出 3~4 m），会挂到 max_msec_kick 超时，表现为踢完站着发呆再突然走。
-    bool ballTooFar = brain->data->ballDetected && brain->data->ball.range > 2.0;
-    // 超时兜底（XML max_msec_kick）：踢球动作播完（约 5.7s）后 rl 侧已自动切回行走模型，
-    // 若球没被踢远、视野也没丢，前面的退出条件会一直不满足——前锋会站着不动。
-    // 到点强制退出走 robocupWalk()，由决策树重新评估下一拍。
-    bool kickTimeout = (maxMsecKick > 0.0) && (elapsed > maxMsecKick);
-    bool shouldExit = kickTimeout || (((ballTooFar || brain->data->tmMyCost > 8.0) && (elapsed > minMsecKick)) || brain->data->lose_ball || brain->tree->getEntry<bool>("ball_out"));
-    
-    if (shouldExit) {
-        recordExitTime();
-        // 必须在这里清 tmImInVisualKick：本分支是“本地判定回合结束”的主路径。只靠 onHalted 清
-        // 会与 decision 锁存互锁——每次都重发 kVisualKick（实机每 3.5 s 一次、模型模式反复切换）。
-        brain->data->tmImInVisualKick = false;
-        startDecelerate(500.0);
-        _pendingRobocupWalk = true;
-        stepDecelerate();
+        modelStart_ = brain_->now();
+        started_ = true;
         return NodeStatus::RUNNING;
     }
 
+    const double elapsed = brain_->msecsSince(modelStart_);
+    if (!brain_->client->kickActive() || elapsed >= 3800.0 ||
+        (data.ballDetected && data.ball.range > 2.0 && elapsed > 1000.0)) {
+        finish();
+        return NodeStatus::SUCCESS;
+    }
+    if (elapsed < 300.0) {
+        brain_->client->requestHead(HeadSource::VisionKick, 0.4, 0.0, 300.0);
+    } else if (elapsed < 550.0) {
+        brain_->client->requestHead(HeadSource::VisionKick, 0.7, 0.0, 250.0);
+    }
     return NodeStatus::RUNNING;
 }
 
 void RLVisionKick::onHalted()
 {
-    brain->data->tmImInVisualKick = false;
-    brain->client->setVelocity(0.0, 0.0, 0.0);
-    brain->client->robocupWalk();
-    recordExitTime();
-    
-    _isDecelerating = false;
-    _visionKickStarted = false;
-    _pendingRobocupWalk = false;
+    finish();
 }
 
-bool RLVisionKick::isMinIntervalSatisfied(double minIntervalMsec)
+void RLVisionKick::finish()
 {
-    // This is a static method, so we can't access brain instance
-    // For now, always return true. If needed, pass brain pointer as parameter
-    return true;
-}
-
-void RLVisionKick::recordExitTime()
-{
-    _lastExitTime = brain->get_clock()->now();
-}
-
-void RLVisionKick::startDecelerate(double durationMs)
-{
-    if (_isDecelerating) {
-        return;
-    }
-    
-    _isDecelerating = true;
-    _decelStartTime = brain->get_clock()->now();
-    _decelDurationMs = durationMs;
-}
-
-bool RLVisionKick::stepDecelerate()
-{
-    if (!_isDecelerating) {
-        return true;
-    }
-    
-    double elapsed = brain->msecsSince(_decelStartTime);
-    brain->client->setVelocity(0.0, 0.0, 0.0);
-    
-    if (elapsed >= _decelDurationMs) {
-        _isDecelerating = false;
-        return true;
-    }
-    
-    return false;
+    brain_->data->shouldExitRLVisionKick = false;
+    brain_->data->tmImInVisualKick = false;
+    brain_->client->stopMotion();
+    // A rejected handoff did not use the model and may be tried again.
+    if (started_) lastExitTime_ = brain_->now();
+    started_ = false;
 }
 
 NodeStatus StandStill::onStart()

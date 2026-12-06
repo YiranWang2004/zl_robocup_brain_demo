@@ -115,5 +115,46 @@ int main(int argc, char **argv) {
         assert(order == std::vector<std::string>({"odom", "truth"}));
         assert(truth.x == 1 && truth.y == 2 && truth.theta == 0);
     }
+
+    cfg.rgbd = true;
+    cfg.color_topic = "/camera/test/color";
+    {
+        auto bridge = std::make_shared<sim::Z01Bridge>(brain, cfg);
+        geometry_msgs::msg::PoseStamped pose;
+        sensor_msgs::msg::Image color, depth;
+        sensor_msgs::msg::CameraInfo info;
+        auto head = observer->create_subscription<geometry_msgs::msg::PoseStamped>(
+            "/robot/head_to_base", 5, [&](const geometry_msgs::msg::PoseStamped &m) { pose = m; });
+        auto rgb = observer->create_subscription<sensor_msgs::msg::Image>(
+            cfg.color_topic, 5, [&](const sensor_msgs::msg::Image &m) { color = m; });
+        auto registered_depth = observer->create_subscription<sensor_msgs::msg::Image>(
+            brain->config->get_depth_image_topic(), 5, [&](const sensor_msgs::msg::Image &m) { depth = m; });
+        auto intrinsics = observer->create_subscription<sensor_msgs::msg::CameraInfo>(
+            brain->config->get_image_camera_info_topic(), 5, [&](const sensor_msgs::msg::CameraInfo &m) { info = m; });
+        const std::string pixels(12, '\x12'), ranges(8, '\x01');
+        sim::RgbdFrame frame{2, 2, {2., 3., .5, .75}, p.time, .002, pixels, ranges};
+        const auto capture_stamp = ns;
+        bridge->receive(p);
+        const double first_pitch = p.joint_ax[28];
+        p.joint_ax[28] += 15.;
+        p.time += .04;
+        ns += 40000000;
+        bridge->receive(p);
+        assert(bridge->publish_rgbd(frame));
+        exec.spin_some();
+        assert(rclcpp::Time(pose.header.stamp).nanoseconds() == capture_stamp);
+        assert(rclcpp::Time(info.header.stamp).nanoseconds() == capture_stamp);
+        assert(rclcpp::Time(color.header.stamp).nanoseconds() == capture_stamp);
+        assert(rclcpp::Time(depth.header.stamp).nanoseconds() == capture_stamp);
+        assert(info.k[0] == 2. && info.k[4] == 3. && info.k[5] == .75);
+        assert(color.encoding == "rgb8" && color.step == 6 && color.data.size() == 12);
+        assert(depth.encoding == "16UC1" && depth.step == 4 && depth.data.size() == 8);
+        assert(depth.data[0] == 2 && depth.data[1] == 2); // 257 counts * 2 mm
+        const double pitch = first_pitch * M_PI / 180.;
+        assert(std::abs(pose.pose.position.z - (.379 - .065162 * std::sin(pitch)
+                                                + .0934945 * std::cos(pitch))) < 1e-8);
+        frame.capture_time += 1.;
+        assert(!bridge->publish_rgbd(frame));
+    }
     rclcpp::shutdown();
 }

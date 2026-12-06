@@ -152,7 +152,7 @@ void KickTargets::init()
 
 void KickTargets::update(
   double pose_x, double pose_y, double pose_theta, double pose_stamp_sec,
-  const ZlIo::NavSnapshot & nav, double now_sec)
+  const ZlIo::NavSnapshot & nav, double now_sec, bool force)
 {
   const bool enable = brain_->get_parameter("zl_io.kick_targets_enable").as_bool();
   if (enable != enable_logged_) {
@@ -184,6 +184,7 @@ void KickTargets::update(
   }
 
   if ((now_sec - pose_stamp_sec) > pose_timeout_sec_) {
+    last_publish_sec_ = 0.0;
     warnThrottled(
       "pose_stale", format("机器人位姿超时 %.2fs，不发布门位姿", now_sec - pose_stamp_sec));
     return;
@@ -222,7 +223,7 @@ void KickTargets::update(
   }
 
   const double period = publish_hz_ > 1.0 ? 1.0 / publish_hz_ : 0.02;
-  if ((now_sec - last_publish_sec_) < period) {
+  if (!force && (now_sec - last_publish_sec_) < period) {
     return;
   }
   last_publish_sec_ = now_sec;
@@ -232,9 +233,8 @@ void KickTargets::update(
 
 bool KickTargets::active(double now_sec) const
 {
-  // 关闭时保持旧行为（消费端用兜底假门），不把“未启用”判成“不可踢”。
   if (!brain_->get_parameter("zl_io.kick_targets_enable").as_bool()) {
-    return true;
+    return false;
   }
   if (!stable_ || last_publish_sec_ <= 0.0) {
     return false;
@@ -246,12 +246,11 @@ void KickTargets::publishTick(
   double pose_x, double pose_y, double pose_theta, const ZlIo::NavSnapshot & nav,
   double now_sec)
 {
-  // 场地系下门心相对机器人的向量（z 用门心与基座的高度差）。
-  const double gx = attack_sign_ * goal_line_x_ - pose_x;
-  const double gy = attack_sign_ * goal_line_y_ - pose_y;
-  // 门外法线（场地系）：从门内指向场内，攻击门在 +x 时即 -x。
-  const double nx_field = -attack_sign_;
-  const double ny_field = 0.0;
+  const double gx = (aim_ ? aim_->x : attack_sign_ * goal_line_x_) - pose_x;
+  const double gy = (aim_ ? aim_->y : attack_sign_ * goal_line_y_) - pose_y;
+  // The adapter negates the normal to recover the intended kick direction.
+  const double nx_field = aim_ ? -std::cos(aim_->direction) : -attack_sign_;
+  const double ny_field = aim_ ? -std::sin(aim_->direction) : 0.0;
 
   Vec3 dest;
   Vec3 normal;

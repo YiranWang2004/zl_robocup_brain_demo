@@ -120,11 +120,9 @@ public:
      */
     int standUp();
 
-    /**
-     * @brief switch to RL-based vision kick mode
-     * @param start true 进入视觉踢球交接（切 RL + t4_kicking），false 忽略
-     */
-    int RLVisionKick(bool start = true);
+    bool prepareKick(robot_io::KickTargets::Aim aim);
+    bool startKick(bool ownRestart = false);
+    bool kickActive() const;
 
     /**
      * @brief request robocup gait（等价于请求行走序列）
@@ -135,6 +133,7 @@ public:
      * @brief Enter damping mode
      */
     int enterDamping();
+    void stopMotion();
 
     double msecsToCollide(double vx, double vy, double vtheta, double maxTime = 10000);
 
@@ -156,6 +155,7 @@ private:
     static constexpr int kHeadSourceCount = 6;  // = HeadSource 枚举取值个数（0..5）
 
     Brain* brain;
+    void updateKickTargets(bool force = false);
     std::unique_ptr<robot_io::ZlIo> zl;
     // zl 侧适配（2026-11-03 由独立节点并入）：真实球门位姿合成、球类型转换
     std::unique_ptr<robot_io::KickTargets> kick_targets;
