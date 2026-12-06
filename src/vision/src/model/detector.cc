@@ -1,21 +1,21 @@
-#include "robot_vision/model/detector.h"
+#include "soccer_vision/model/detector.h"
 
 #include <stdexcept>
 #include <filesystem>
 
 #ifdef NO_CUDA
-#include "robot_vision/model/onnx/detection_impl.h"
+#include "soccer_vision/model/onnx/detection_impl.h"
 #else
-#include "robot_vision/model/trt/impl.h"
+#include "soccer_vision/model/trt/impl.h"
 #endif
 
-namespace robot_vision {
+namespace soccer_vision {
 
 // const std::vector<std::string> YoloV8Detector::kClassLabels{"Ball", "Goalpost", "Person", "LCross",
 //                                                             "TCross", "XCross", "PenaltyPoint", "Opponent", "BRMarker"};
 
 const std::vector<std::string> YoloV8Detector::kClassLabels{"Ball", "Goalpost", "LCross", "TCross", "XCross", 
-                                                            "PenaltyPoint", "Opponent", "Person"};
+                                                            "PenaltyPoint", "Opponent", "Person", "Shoe"};
 std::shared_ptr<YoloV8Detector> YoloV8Detector::CreateYoloV8Detector(const YAML::Node &node, const std::string model_path_override) {
     try {        
         std::string model_path = model_path_override.empty() ? node["model_path"].as<std::string>() : model_path_override;
@@ -65,4 +65,4 @@ cv::Mat YoloV8Detector::DrawDetection(const cv::Mat &img, const std::vector<Dete
     return img_out;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

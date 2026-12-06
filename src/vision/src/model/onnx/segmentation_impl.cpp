@@ -1,10 +1,10 @@
-#include "robot_vision/model/onnx/segmentation_impl.h"
+#include "soccer_vision/model/onnx/segmentation_impl.h"
 
 #include <regex>
 #include <stdexcept>
 #include <chrono>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 // Reuse PreProcess and BlobFromImage from detection_impl.cpp
 cv::Mat PreProcessSeg(const cv::Mat &src_img, cv::Size &dst_img_size) {
@@ -185,7 +185,7 @@ void YoloV8SegmentorONNX::Init(std::string model_path) {
 }
 
 template <typename T>
-std::vector<robot_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(const cv::Mat &img) {
+std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(const cv::Mat &img) {
     int img_width = img.cols;
     int img_height = img.rows;
     
@@ -304,11 +304,11 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(co
     cv::dnn::NMSBoxes(boxes, confidences, confidence_, nms_threshold_, nms_results);
     
     // Generate final results with masks
-    std::vector<robot_vision::SegmentationRes> results;
+    std::vector<soccer_vision::SegmentationRes> results;
     float *proto_ptr = (float *)proto_data.data;
     
     for (int idx : nms_results) {
-        robot_vision::SegmentationRes result;
+        soccer_vision::SegmentationRes result;
         result.bbox = boxes[idx];
         result.class_id = class_ids[idx];
         result.confidence = confidences[idx];
@@ -390,7 +390,7 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(co
     return results;
 }
 
-std::vector<robot_vision::SegmentationRes> YoloV8SegmentorONNX::Inference(const cv::Mat &img) {
+std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorONNX::Inference(const cv::Mat &img) {
     if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
         return InferenceImpl<float>(img);
     } else {
@@ -398,4 +398,4 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorONNX::Inference(const 
     }
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

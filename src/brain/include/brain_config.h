@@ -23,8 +23,7 @@ using namespace std;
  * 2) `config/config_local.yaml` 与 `~/agents/soccer/brain.yaml` 是可选覆盖层，
  *    存在才加载（launch.py 逐层判断），按顺序逐键覆盖前一层。
  * 3) launch 内联参数优先级最高（`real_robot:=true` 等分支会重写部分键），
- *    生效值用 `ros2 param get /brain_node <参数名>` 或 `ros2 param dump /brain_node`
- *    核对，勿凭 yaml 推断。
+ *    生效值一律用 `scripts/joint_test/check_brain_params.sh` 核对，勿凭 yaml 推断。
  */
 class BrainConfig
 {
@@ -100,6 +99,7 @@ public:
 
 
     bool get_enable_com();
+    bool get_multi_instance();
 
     string get_tree_file_path();
 
@@ -189,7 +189,7 @@ public:
     void calcMapLines();
     void calcMapMarkings();
 
-    void handle(const FieldDimensions *field_override = nullptr);
+    void handle();
     
     void print(ostream &os);
 

@@ -1,9 +1,10 @@
-#include "robot_vision/model/trt/impl.h"
-#include "robot_vision/model/trt/logging.h"
+#include "soccer_vision/model/trt/impl.h"
+#include "soccer_vision/model/trt/logging.h"
 
 #include <fstream>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <opencv2/opencv.hpp>
 
 #include <stdexcept>
@@ -11,11 +12,11 @@
 
 #if (NV_TENSORRT_MAJOR == 8) && (NV_TENSORRT_MINOR == 6)
 
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/model.h"
-#include "robot_vision/model/trt/postprocess.h"
-#include "robot_vision/model/trt/preprocess.h"
-#include "robot_vision/model/trt/utils.h"
+#include "soccer_vision/model/trt/cuda_utils.h"
+#include "soccer_vision/model/trt/model.h"
+#include "soccer_vision/model/trt/postprocess.h"
+#include "soccer_vision/model/trt/preprocess.h"
+#include "soccer_vision/model/trt/utils.h"
 
 Logger gLogger;
 const int kOutputSize = kMaxNumOutputBbox * sizeof(Detection) / sizeof(float) + 1;
@@ -48,30 +49,53 @@ void serialize_det_engine(std::string& wts_name, std::string& engine_name, int& 
     delete builder;
 }
 
+namespace {
+
+void DeserializeEngine(const std::string &engine_name, IRuntime **runtime, ICudaEngine **engine,
+                       IExecutionContext **context, bool segmentation) {
+    std::ifstream file(engine_name, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0) {
+        throw std::runtime_error("Missing or empty TensorRT engine: " + engine_name);
+    }
+
+    std::vector<char> serialized_engine(static_cast<std::size_t>(size));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(serialized_engine.data(), static_cast<std::streamsize>(size))) {
+        throw std::runtime_error("Failed to read TensorRT engine: " + engine_name);
+    }
+
+    std::unique_ptr<IRuntime> loaded_runtime(createInferRuntime(gLogger));
+    if (!loaded_runtime) {
+        throw std::runtime_error("Failed to create TensorRT runtime: " + engine_name);
+    }
+    std::unique_ptr<ICudaEngine> loaded_engine(
+        loaded_runtime->deserializeCudaEngine(serialized_engine.data(), serialized_engine.size()));
+    if (!loaded_engine) {
+        throw std::runtime_error("Failed to deserialize TensorRT engine: " + engine_name);
+    }
+    if (loaded_engine->getNbBindings() != (segmentation ? 3 : 2) ||
+        loaded_engine->getBindingIndex(kInputTensorName) != 0 ||
+        loaded_engine->getBindingIndex(kOutputTensorName) != 1 ||
+        (segmentation && loaded_engine->getBindingIndex("proto") != 2)) {
+        throw std::runtime_error("Unexpected TensorRT engine bindings: " + engine_name);
+    }
+
+    std::unique_ptr<IExecutionContext> loaded_context(loaded_engine->createExecutionContext());
+    if (!loaded_context) {
+        throw std::runtime_error("Failed to create TensorRT execution context: " + engine_name);
+    }
+    *runtime = loaded_runtime.release();
+    *engine = loaded_engine.release();
+    *context = loaded_context.release();
+}
+
+} // namespace
+
 void deserialize_det_engine(std::string& engine_name, IRuntime** runtime, ICudaEngine** engine,
                         IExecutionContext** context) {
     std::cout << "loading det engine: " << engine_name << std::endl;
-    std::ifstream file(engine_name, std::ios::binary);
-    if (!file.good()) {
-        std::cerr << "read " << engine_name << " error!" << std::endl;
-        assert(false);
-    }
-    size_t size = 0;
-    file.seekg(0, file.end);
-    size = file.tellg();
-    file.seekg(0, file.beg);
-    char* serialized_engine = new char[size];
-    assert(serialized_engine);
-    file.read(serialized_engine, size);
-    file.close();
-
-    *runtime = createInferRuntime(gLogger);
-    assert(*runtime);
-    *engine = (*runtime)->deserializeCudaEngine(serialized_engine, size);
-    assert(*engine);
-    *context = (*engine)->createExecutionContext();
-    assert(*context);
-    delete[] serialized_engine;
+    DeserializeEngine(engine_name, runtime, engine, context, false);
 }
 
 void prepare_det_buffer(ICudaEngine* engine, float** input_buffer_device, float** output_buffer_device,
@@ -138,7 +162,7 @@ void YoloV8DetectorTRT::Init(std::string model_path) {
   std::cout << "det model initialization, done!"  << std::endl;
 }
 
-std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::Mat& img) {
+std::vector<soccer_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::Mat& img) {
   auto start = std::chrono::system_clock::now();
   // Preprocess
   std::vector<cv::Mat> img_batch = {img};
@@ -155,7 +179,7 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::M
       batch_process(res_batch, decode_ptr_host, img_batch.size(), bbox_element, img_batch);
   }
 
-  std::vector<robot_vision::DetectionRes> ret;
+  std::vector<soccer_vision::DetectionRes> ret;
   auto scale = std::min(kInputW / static_cast<float>(img.cols), kInputH / static_cast<float>(img.rows));
   auto offset_x = (kInputW - img.cols * scale) / 2;
   auto offset_y = (kInputH - img.rows * scale) / 2;
@@ -165,7 +189,7 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::M
   cv::invertAffineTransform(s2d, d2s);
   
   for (auto res : res_batch[0]) {
-    robot_vision::DetectionRes det_res;
+    soccer_vision::DetectionRes det_res;
     int x_min = std::max(0, static_cast<int>(res.bbox[0] * d2s.at<float>(0, 0) + d2s.at<float>(0, 2)));
     int y_min = std::max(0, static_cast<int>(res.bbox[1] * d2s.at<float>(1, 1) + d2s.at<float>(1, 2)));
     int x_max = std::min(img.cols - 1, static_cast<int>(res.bbox[2] * d2s.at<float>(0, 0) + d2s.at<float>(0, 2)));
@@ -263,27 +287,7 @@ void serialize_seg_engine(std::string& wts_name, std::string& engine_name, std::
 void deserialize_seg_engine(std::string& engine_name, IRuntime** runtime, ICudaEngine** engine,
                         IExecutionContext** context) {
     std::cout << "loading seg engine: " << engine_name << std::endl;
-    std::ifstream file(engine_name, std::ios::binary);
-    if (!file.good()) {
-        std::cerr << "read " << engine_name << " error!" << std::endl;
-        assert(false);
-    }
-    size_t size = 0;
-    file.seekg(0, file.end);
-    size = file.tellg();
-    file.seekg(0, file.beg);
-    char* serialized_engine = new char[size];
-    assert(serialized_engine);
-    file.read(serialized_engine, size);
-    file.close();
-
-    *runtime = createInferRuntime(gLogger);
-    assert(*runtime);
-    *engine = (*runtime)->deserializeCudaEngine(serialized_engine, size);
-    assert(*engine);
-    *context = (*engine)->createExecutionContext();
-    assert(*context);
-    delete[] serialized_engine;
+    DeserializeEngine(engine_name, runtime, engine, context, true);
 }
 
 void prepare_seg_buffer(ICudaEngine* engine, float** input_buffer_device, float** output_buffer_device,
@@ -376,7 +380,7 @@ YoloV8SegmentorTRT::~YoloV8SegmentorTRT() {
   delete runtime;
 }
 
-std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const cv::Mat& img) {
+std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const cv::Mat& img) {
   auto start = std::chrono::system_clock::now();
   // Preprocess
   std::vector<cv::Mat> img_batch = {img};
@@ -412,7 +416,7 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const c
       std::cerr << "seg_postprocess is not support in gpu right now" << std::endl;
   }
 
-  std::vector<robot_vision::SegmentationRes> ret;
+  std::vector<soccer_vision::SegmentationRes> ret;
   auto scale = std::min(kInputW / static_cast<float>(img.cols), kInputH / static_cast<float>(img.rows));
   auto offset_x = (kInputW - img.cols * scale) / 2;
   auto offset_y = (kInputH - img.rows * scale) / 2;
@@ -423,7 +427,7 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const c
   
   for (size_t i = 0; i < res_batch[0].size(); i++) {
     auto res = res_batch[0][i];
-    robot_vision::SegmentationRes seg_res;
+    soccer_vision::SegmentationRes seg_res;
     int x_min = std::max(0, static_cast<int>(res.bbox[0] * d2s.at<float>(0, 0) + d2s.at<float>(0, 2)));
     int y_min = std::max(0, static_cast<int>(res.bbox[1] * d2s.at<float>(1, 1) + d2s.at<float>(1, 2)));
     int x_max = std::min(img.cols - 1, static_cast<int>(res.bbox[2] * d2s.at<float>(0, 0) + d2s.at<float>(0, 2)));
@@ -539,7 +543,7 @@ void YoloV8DetectorTRT::Init(std::string model_path) {
     }
 
     input_size_ = model_input_dims_.d[0] * model_input_dims_.d[1] * model_input_dims_.d[2] * model_input_dims_.d[3];
-    output_size_ = model_output_dims_.d[0] * model_output_dims_.d[1] * model_output_dims_.d[2];
+    output_size_ = static_cast<size_t>(model_output_dims_.d[1]) * model_output_dims_.d[2];
     input_buff_ = (float*)malloc(input_size_ * sizeof(float));
     output_buff_ = (float*)malloc(output_size_ * sizeof(float));
     cudaMalloc(&input_mem_, input_size_ * sizeof(float));
@@ -568,7 +572,7 @@ void YoloV8DetectorTRT::Init(std::string model_path) {
     std::cout << "det model initialization, done!"  << std::endl;
 }
 
-std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::Mat& img) {
+std::vector<soccer_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::Mat& img) {
     std::vector<float> factors;
     if (!PreProcess(img, model_input_dims_.d + 2, input_buff_, factors))
     {
@@ -603,7 +607,7 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::Inference(const cv::M
 
     img_width_ = img.cols;
     img_height_ = img.rows;
-    std::vector<robot_vision::DetectionRes> outputs = PostProcess(factors);
+    std::vector<soccer_vision::DetectionRes> outputs = PostProcess(factors);
 
     std::cout << "finish inference " << std::endl;
     return outputs;
@@ -637,13 +641,17 @@ bool YoloV8DetectorTRT::LoadEngine()
     if (!engine_)
         return false;
     
-    int nbio = engine_->getNbIOTensors();
     const char* inputname = engine_->getIOTensorName(0);
     const char* outputname = engine_->getIOTensorName(engine_->getNbIOTensors() - 1);
     Dims input_shape = engine_->getTensorShape(inputname);
     Dims output_shape = engine_->getTensorShape(outputname);
+    if (output_shape.nbDims != 3 || output_shape.d[0] != 1 ||
+        output_shape.d[1] <= 4 || output_shape.d[2] <= 0) {
+        std::cerr << "Expected a detection output tensor with shape [1, 4 + classes, boxes]" << std::endl;
+        return false;
+    }
     model_input_dims_ = Dims4(input_shape.d[0], input_shape.d[1], input_shape.d[2], input_shape.d[3]);
-    model_output_dims_ = Dims4(output_shape.d[0], output_shape.d[1], output_shape.d[2], output_shape.d[3]);
+    model_output_dims_ = output_shape;
     std::cout << "model input dims: " << input_shape.d[0] << " " << input_shape.d[1] << " " << input_shape.d[2] << " " << input_shape.d[3] << std::endl;
     std::cout << "model output dims: " << output_shape.d[0] << " " << output_shape.d[1] << " " << output_shape.d[2] << std::endl;
    
@@ -652,38 +660,22 @@ bool YoloV8DetectorTRT::LoadEngine()
 }
 
 
-std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::PostProcess(std::vector<float> factors)
+std::vector<soccer_vision::DetectionRes> YoloV8DetectorTRT::PostProcess(std::vector<float> factors)
 {
-    const int outputSize = model_output_dims_.d[1];
-    //float* output = static_cast<float*>(output_buff_);
-    cv::Mat outputs(outputSize, 8400, CV_32F, output_buff_);
+    const int channels = model_output_dims_.d[1];
+    const int box_count = model_output_dims_.d[2];
+    const int class_count = channels - 4;
+    const cv::Mat channel_major_output(channels, box_count, CV_32F, output_buff_);
+    cv::Mat outputs;
+    cv::transpose(channel_major_output, outputs);
 
     std::vector<int> class_ids;
     std::vector<float> confidences;
     std::vector<cv::Rect> boxes;
-    // Preprocessing output results
-    const int class_num = outputSize - 4; // 4 for box[x,y,w,h]
-    int rows = outputs.size[0];
-    int dimensions = outputs.size[1];
-    bool yolov8 = false;
-
-    if (dimensions > rows)
+    for (int i = 0; i < outputs.rows; ++i)
     {
-        yolov8 = true;
-        rows = outputs.size[1];
-        dimensions = outputs.size[0];
-
-        outputs = outputs.reshape(1, dimensions);
-        cv::transpose(outputs, outputs);
-    }
-
-    float* data = (float*)outputs.data;
-    for (int i = 0; i < rows; ++i)
-    {
-        float* classes_scores = data + 4;
-
-        cv::Mat scores(1, class_num, CV_32FC1, classes_scores);
-        // std::cout << "scores: " << scores << std::endl;
+        float* data = outputs.ptr<float>(i);
+        cv::Mat scores(1, class_count, CV_32FC1, data + 4);
         cv::Point class_id;
         double max_class_score;
 
@@ -698,18 +690,16 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorTRT::PostProcess(std::vect
             confidences.push_back(max_class_score);
             class_ids.push_back(class_id.x);
         }
-
-        data += dimensions;
     }
     std::vector<int> nms_result;
     cv::dnn::NMSBoxes(boxes, confidences, 0.25, 0.4, nms_result);
 
-    std::vector<robot_vision::DetectionRes> detections{};
+    std::vector<soccer_vision::DetectionRes> detections{};
     for (unsigned long i = 0; i < nms_result.size(); ++i)
     {
         int idx = nms_result[i];
 
-        robot_vision::DetectionRes result;
+        soccer_vision::DetectionRes result;
         result.class_id = class_ids[idx];
         result.confidence = confidences[idx];
         result.bbox = boxes[idx];
@@ -800,7 +790,7 @@ void YoloV8SegmentorTRT::Init(std::string model_path) {
     std::cout << "seg model initialization, done!"  << std::endl;
 }
 
-std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const cv::Mat& img) {
+std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const cv::Mat& img) {
     std::vector<float> factors;
     if (!PreProcess(img, model_input_dims_.d + 2, input_buff_, factors))
     {
@@ -836,13 +826,13 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::Inference(const c
 
     img_width_ = img.cols;
     img_height_ = img.rows;
-    std::vector<robot_vision::SegmentationRes> outputs = PostProcess(factors);
+    std::vector<soccer_vision::SegmentationRes> outputs = PostProcess(factors);
 
     std::cout << "finish inference " << std::endl;
     return outputs;
 }
 
-std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::PostProcess(std::vector<float> factors) {
+std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorTRT::PostProcess(std::vector<float> factors) {
     cv::Mat det_outputs(model_output1_dims_.d[1], model_output1_dims_.d[2], CV_32F, det_output_buff_);
     std::vector<cv::Mat> masks;
     const int mask_num = model_output2_dims_.d[1];
@@ -907,12 +897,12 @@ std::vector<robot_vision::SegmentationRes> YoloV8SegmentorTRT::PostProcess(std::
     std::vector<int> nms_result;
     cv::dnn::NMSBoxes(boxes, confidences, 0.25, 0.4, nms_result);
 
-    std::vector<robot_vision::SegmentationRes> segmentations{};
+    std::vector<soccer_vision::SegmentationRes> segmentations{};
     for (unsigned long i = 0; i < nms_result.size(); ++i)
     {
         int idx = nms_result[i];
 
-        robot_vision::SegmentationRes result;
+        soccer_vision::SegmentationRes result;
         result.class_id = class_ids[idx];
         result.confidence = confidences[idx];
         result.bbox = boxes[idx];

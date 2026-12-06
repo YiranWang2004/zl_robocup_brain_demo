@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CycloneDDS xmlns="https://cdds.io/config"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <!--
+    NX 上位机专用白名单（域10 走 lo，域100 绑 NX 有线口 10.1.2.4）。
+
+    2026-11-04：zl_robot 从本仓库解绑后，本文件改由仓库自带（原先放在
+    zl_robot/config/cyclonedds_bridge_whitelist_nx.xml，随 zl_robot 一起消失）。
+    每台机器人内部都是 3588(10.1.2.3) ↔ NX(10.1.2.4)，因此本模板可通用；
+    若某台 NX 有线口地址不同，用 NX_WHITELIST_XML=<path> 覆盖或在现场另存副本。
+  -->
+  <Domain Id="10">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="lo" multicast="false"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+      <MulticastRecvNetworkInterfaceAddresses>none</MulticastRecvNetworkInterfaceAddresses>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+  <Domain Id="100">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="10.1.2.4" multicast="true"/>
+      </Interfaces>
+      <AllowMulticast>spdp</AllowMulticast>
+      <MulticastRecvNetworkInterfaceAddresses>preferred</MulticastRecvNetworkInterfaceAddresses>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

@@ -1,10 +1,14 @@
-#include "robot_vision/vision_node.h"
+#include "soccer_vision/vision_node.h"
 
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -12,28 +16,76 @@
 #include <fstream>
 
 #include <yaml-cpp/yaml.h>
-#ifndef Z01_SIMULATION
+#include <sensor_msgs/image_encodings.hpp>
 #include "ament_index_cpp/get_package_share_directory.hpp"
-#endif
 
 #include "vision_interface/msg/detected_object.hpp"
 #include "vision_interface/msg/detections.hpp"
 
-#include "robot_vision/base/data_syncer.hpp"
-#include "robot_vision/base/data_logger.hpp"
-#include "robot_vision/base/misc_utils.hpp"
-#include "robot_vision/model/detector.h"
-#include "robot_vision/model/segmentor.h"
-#include "robot_vision/pose_estimator/pose_estimator.h"
-#include "robot_vision/img_bridge.h"
+#include "soccer_vision/base/data_syncer.hpp"
+#include "soccer_vision/base/data_logger.hpp"
+#include "soccer_vision/base/vision_run_log.h"
+#include "soccer_vision/base/misc_utils.hpp"
+#include "soccer_vision/model//detector.h"
+#include "soccer_vision/model//segmentor.h"
+#include "soccer_vision/pose_estimator/pose_estimator.h"
+#include "soccer_vision/img_bridge.h"
 
-namespace robot_vision {
+namespace soccer_vision {
 
 namespace {
 
-bool RejectProjectedBallSize(const DetectionRes &detection, const Pose &eye_to_foot,
-                             const Pose &projected_ball_foot, const Intrinsics &intr,
-                             float expected_radius, float radius_tolerance) {
+using RunLogLevel = VisionRunLog::Level;
+
+constexpr std::int64_t kImageStreamTimeoutMs = 1000;
+constexpr int kMissingImageWarningInterval = 10;
+
+void LogMissingImageWarning(VisionRunLog &log, std::uint64_t frame, const char *stream, int &missing_frames) {
+    if (++missing_frames == kMissingImageWarningInterval) {
+        missing_frames = 0;
+        log.Write(RunLogLevel::Warning, "帧=" + std::to_string(frame) + " " + stream
+                  + "=连续" + std::to_string(kMissingImageWarningInterval) + "帧缺失或不可用");
+    }
+}
+
+std::int64_t SteadyTimeMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string FramePrefix(std::uint64_t frame, const builtin_interfaces::msg::Time *stamp, const char *rgb_status) {
+    std::ostringstream line;
+    line << "帧=" << frame << " RGB时间戳=";
+    if (stamp && (stamp->sec != 0 || stamp->nanosec != 0)) {
+        line << stamp->sec << '.' << std::setfill('0') << std::setw(9) << stamp->nanosec;
+    } else {
+        line << "N/A";
+    }
+    line << " RGB=" << rgb_status;
+    return line.str();
+}
+
+void WritePoseInfo(std::ostream &line, const PoseSyncInfo &info) {
+    line << std::fixed << std::setprecision(1) << " 位姿时差=";
+    if (info.offset_ms) line << *info.offset_ms << "ms";
+    else line << "N/A";
+    line << " 等待=" << info.wait_ms << "ms";
+    switch (info.status) {
+        case PoseSyncInfo::Status::Matched: line << " 位姿=已配对"; break;
+        case PoseSyncInfo::Status::TooNew: line << " 位姿=过新"; break;
+        case PoseSyncInfo::Status::TimedOut: line << " 位姿=等待超时"; break;
+        case PoseSyncInfo::Status::Missing: line << " 位姿=未配对"; break;
+    }
+}
+
+constexpr float kDefaultBallConfidence = 0.7F;
+constexpr float kDistantBallConfidence = 0.5F;
+constexpr double kBallConfidenceDistance = 6.0;
+constexpr double kBallSizeCheckDistance = 8.0;
+
+bool RejectBallProjection(const DetectionRes &detection, const Pose &eye_to_foot,
+                          const Pose &projected_ball_foot, const Intrinsics &intr,
+                          float expected_radius, float radius_tolerance, bool check_size) {
     const auto xyz_foot = projected_ball_foot.getTranslationVec();
     const cv::Point3f point_camera = eye_to_foot.inverse() *
         cv::Point3f(xyz_foot[0], xyz_foot[1], xyz_foot[2]);
@@ -41,14 +93,15 @@ bool RejectProjectedBallSize(const DetectionRes &detection, const Pose &eye_to_f
     if (!std::isfinite(z) || z <= 0.0F || !std::isfinite(intr.fx) || intr.fx <= 0.0F ||
         !std::isfinite(intr.fy) || intr.fy <= 0.0F ||
         detection.bbox.width <= 0 || detection.bbox.height <= 0) {
-        return false;
+        return true;
     }
+    if (!check_size) return false;
 
     // Use the longer observed side for both edge and occluded detections.
     const float estimated_radius = 0.5F * z * std::max(
         detection.bbox.width / intr.fx, detection.bbox.height / intr.fy);
-    if (!std::isfinite(estimated_radius)) return false;
-    return std::abs(estimated_radius - expected_radius) > radius_tolerance;
+    return !std::isfinite(estimated_radius) ||
+           std::abs(estimated_radius - expected_radius) > radius_tolerance;
 }
 
 void AdjustEdgeBallCenter(const DetectionRes &detection, const cv::Size &image_size,
@@ -122,10 +175,9 @@ bool EstimateDepthAtPixel(const cv::Mat &depth, const cv::Point2f &uv, const Int
 
 } // namespace
 
-VisionNode::VisionNode(const std::string &node_name, const rclcpp::NodeOptions &options) :
-    rclcpp::Node(node_name, options) {
+VisionNode::VisionNode(const std::string &node_name, VisionRunLog &run_log, const rclcpp::NodeOptions &options) :
+    rclcpp::Node(node_name, options), run_log_(run_log) {
     this->declare_parameter<bool>("offline_mode", false);
-    this->declare_parameter<bool>("pose_use_message_stamp", false);
     this->declare_parameter<bool>("show_det", false);
     this->declare_parameter<bool>("show_seg", false);
     this->declare_parameter<bool>("publish_det_img", false);
@@ -144,44 +196,19 @@ VisionNode::VisionNode(const std::string &node_name, const rclcpp::NodeOptions &
 }
 
 // TODO(GW): oneline offline
-void VisionNode::Init(const std::string &cfg_template_path,
-                      const std::vector<std::string> &cfg_paths) {
+void VisionNode::Init(const std::string &cfg_template_path, const std::string &cfg_path) {
     if (!std::filesystem::exists(cfg_template_path)) {
-        // TODO(SS): throw exception here
-        std::cerr << "Error: Configuration template file '" << cfg_template_path << "' does not exist." << std::endl;
-        return;
+        throw std::runtime_error("配置文件不存在 " + cfg_template_path);
     }
 
     YAML::Node node = YAML::LoadFile(cfg_template_path);
-    for (const auto &cfg_path : cfg_paths) {
-        if (cfg_path.empty() || !std::filesystem::exists(cfg_path)) {
-            std::cout << "Optional config layer not found, skipped: " << cfg_path << std::endl;
-            continue;
-        }
+    if (!std::filesystem::exists(cfg_path)) {
+        std::cout << "Warning: Configuration file empty!" << std::endl;
+    } else {
         YAML::Node cfg_node = YAML::LoadFile(cfg_path);
         // merge input cfg to template cfg
         MergeYAML(node, cfg_node);
-        std::cout << "merged config layer: " << cfg_path << std::endl;
     }
-
-    // 模型路径允许写成相对路径：先按当前工作目录找，找不到再到 vision 包
-    // share 目录下找。这样从任意目录 ros2 launch 都能加载随包安装的模型。
-#ifdef Z01_SIMULATION
-    const auto package_share = std::filesystem::path(cfg_template_path).parent_path().parent_path();
-#else
-    const auto package_share = std::filesystem::path(ament_index_cpp::get_package_share_directory("vision"));
-#endif
-    auto resolve_model_path = [&](YAML::Node model) {
-        if (!model || !model["model_path"]) return;
-        const std::string path = model["model_path"].as<std::string>();
-        if (path.empty() || path.front() == '/' || std::filesystem::exists(path)) return;
-        const auto candidate = package_share / path;
-        if (std::filesystem::exists(candidate)) {
-            model["model_path"] = candidate.string();
-        }
-    };
-    resolve_model_path(node["detection_model"]);
-    resolve_model_path(node["segmentation_model"]);
 
     std::cout << "loaded file: " << std::endl
               << node << std::endl;
@@ -194,14 +221,13 @@ void VisionNode::Init(const std::string &cfg_template_path,
     this->get_parameter<bool>("publish_det_img", publish_det_img_);
     this->get_parameter<int>("publish_det_img_fps", publish_det_img_fps_);
     this->get_parameter<int>("publish_det_img_quality", publish_det_img_quality_);
+    publish_det_img_quality_ = std::clamp(publish_det_img_quality_, 1, 100);
     this->get_parameter<double>("publish_det_img_scale", publish_det_img_scale_);
     publish_det_img_fps_ = std::max(1, publish_det_img_fps_);
-    publish_det_img_quality_ = std::clamp(publish_det_img_quality_, 1, 100);
     publish_det_img_scale_ = std::clamp(publish_det_img_scale_, 0.2, 1.0);
     this->get_parameter<bool>("save_data", save_data_);
     this->get_parameter<bool>("save_depth", save_depth_);
     this->get_parameter<bool>("offline_mode", offline_mode_);
-    this->get_parameter<bool>("pose_use_message_stamp", pose_use_message_stamp_);
     this->get_parameter<std::string>("color_topic", color_topic_);
     this->get_parameter<std::string>("depth_topic", depth_topic_);
     this->get_parameter<std::string>("intrin_topic", intrin_topic_);
@@ -212,7 +238,8 @@ void VisionNode::Init(const std::string &cfg_template_path,
         if(detection_model_path[0] == '/') {
             // absolute path, do nothing
         } else {
-            detection_model_path = (package_share / detection_model_path).string();
+            std::string package_path = ament_index_cpp::get_package_share_directory("vision");
+            detection_model_path = (std::filesystem::path(package_path) / detection_model_path).string();
         }
     }
 
@@ -224,7 +251,8 @@ void VisionNode::Init(const std::string &cfg_template_path,
         if(segmentation_model_path[0] == '/') {
             // absolute path, do nothing
         } else {
-            segmentation_model_path = (package_share / segmentation_model_path).string();
+            std::string package_path = ament_index_cpp::get_package_share_directory("vision");
+            segmentation_model_path = (std::filesystem::path(package_path) / segmentation_model_path).string();
         }
     }
     
@@ -268,11 +296,28 @@ void VisionNode::Init(const std::string &cfg_template_path,
 
     // init detector
     if (!node["detection_model"]) {
-        std::cerr << "no detection model param here" << std::endl;
-        return;
+        run_log_.Write(RunLogLevel::Error, "检测模型加载=失败 原因=缺少 detection_model 配置");
+        throw std::runtime_error("缺少 detection_model 配置");
     } else {
+        const std::string model_path = detection_model_path.empty()
+            ? as_or<std::string>(node["detection_model"]["model_path"], "") : detection_model_path;
+        run_log_.Write(RunLogLevel::Info, "检测模型加载=开始 路径=" + model_path);
+        if (model_path.empty() || !std::filesystem::is_regular_file(model_path)) {
+            run_log_.Write(RunLogLevel::Error, "检测模型加载=失败 原因=文件不存在 路径=" + model_path);
+            throw std::runtime_error("检测模型文件不存在 " + model_path);
+        }
         detector_ = YoloV8Detector::CreateYoloV8Detector(node["detection_model"], detection_model_path);
+        if (!detector_) {
+            run_log_.Write(RunLogLevel::Error, "检测模型加载=失败 路径=" + model_path);
+            throw std::runtime_error("Failed to initialize the detection model");
+        }
+        run_log_.Write(RunLogLevel::Info, "检测模型加载=成功 路径=" + model_path);
         classnames_ = node["detection_model"]["classnames"].as<std::vector<std::string>>();
+        // A vision_local.yaml from an older model may omit newly appended classes.
+        const auto &class_labels = YoloV8Detector::kClassLabels;
+        if (classnames_.size() < class_labels.size()) {
+            classnames_.insert(classnames_.end(), class_labels.begin() + classnames_.size(), class_labels.end());
+        }
         // detector post processing
         float default_threshold = as_or<float>(node["detection_model"]["confidence_threshold"], 0.2);
         if (node["detection_model"]["post_process"]) {
@@ -285,7 +330,7 @@ void VisionNode::Init(const std::string &cfg_template_path,
                 // set default confidence for other classes
                 for (const auto &classname : classnames_) {
                     if (confidence_map_.find(classname) == confidence_map_.end()) {
-                        confidence_map_[classname] = default_threshold;
+                        confidence_map_[classname] = classname == "Ball" ? kDefaultBallConfidence : default_threshold;
                     }
                 }
             } else {
@@ -295,14 +340,16 @@ void VisionNode::Init(const std::string &cfg_template_path,
     }
 
     if (!node["segmentation_model"]) {
-        std::cerr << "no segmentation model param found" << std::endl;
+        run_log_.Write(RunLogLevel::Info, "分割模型加载=未配置");
     } else {
-        segmentor_ = YoloV8Segmentor::CreateYoloV8Segmentor(node["segmentation_model"], segmentation_model_path);
-        // -1 = 不按类别过滤（seg_261112 单类模型）；缺省 1 兼容 joint_test/仿真的多类 ONNX 模型。
-        field_line_class_id_ = as_or<int>(node["segmentation_model"]["field_line_class_id"], 1);
-        if (field_line_class_id_ < -1) {
-            throw std::runtime_error("segmentation_model.field_line_class_id must be >= -1 (-1 = accept all)");
+        const std::string model_path = segmentation_model_path.empty()
+            ? as_or<std::string>(node["segmentation_model"]["model_path"], "") : segmentation_model_path;
+        run_log_.Write(RunLogLevel::Info, "分割模型加载=开始 路径=" + model_path);
+        if (!model_path.empty() && std::filesystem::is_regular_file(model_path)) {
+            segmentor_ = YoloV8Segmentor::CreateYoloV8Segmentor(node["segmentation_model"], segmentation_model_path);
         }
+        run_log_.Write(segmentor_ ? RunLogLevel::Info : RunLogLevel::Warning,
+                       std::string(segmentor_ ? "分割模型加载=成功 路径=" : "分割模型加载=失败 路径=") + model_path);
     }
 
     // add detector_ warmup
@@ -311,13 +358,9 @@ void VisionNode::Init(const std::string &cfg_template_path,
     use_depth_ = as_or<bool>(node["use_depth"], false);
     data_syncer_ = std::make_shared<DataSyncer>(use_depth_);
     bool save_data_nonstationary = as_or<bool>(node["misc"]["save_data_nonstationary"], true);
-    data_logger_.reset();
-    if (save_data_) {
-        const char *user_home = std::getenv("HOME");
-        const auto root = user_home ? std::filesystem::path(user_home) / "Workspace"
-                                    : std::filesystem::current_path();
-        const auto log_root = root / "vision_log" / getTimeString();
-        data_logger_ = std::make_shared<DataLogger>(log_root.string(), save_data_nonstationary);
+    std::string log_root = std::string(std::getenv("HOME")) + "/Workspace/vision_log/" + getTimeString();
+    data_logger_ = save_data_ ? std::make_shared<DataLogger>(log_root, save_data_nonstationary) : nullptr;
+    if (data_logger_) {
         data_logger_->LogYAML(node, "vision_local.yaml");
     }
     seg_data_syncer_ = std::make_shared<DataSyncer>(false);
@@ -429,19 +472,26 @@ void VisionNode::Init(const std::string &cfg_template_path,
     }
     ball_pub_ = this->create_publisher<vision_interface::msg::Ball>("/soccer/ball" + topic_suffix, rclcpp::QoS(1));
     if (publish_det_img_) {
-        det_img_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
+        detection_img_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
             "/soccer/debug/detection_img" + topic_suffix, rclcpp::QoS(1));
     }
 
     if (offline_mode_) {
         pose_tf_sub_ = this->create_subscription<geometry_msgs::msg::TransformStamped>("/soccer/t_eye2foot" + topic_suffix, 10, std::bind(&VisionNode::PoseTFCallBack, this, std::placeholders::_1));
     } else {
-        pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>("/robot/head_to_base" + topic_suffix, 10, std::bind(&VisionNode::PoseCallBack, this, std::placeholders::_1), sub_opt_4);
+        pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+            "/robot/head_to_base" + topic_suffix, 10,
+            std::bind(&VisionNode::PoseCallBack, this, std::placeholders::_1), sub_opt_4);
         pose_tf_pub_ = this->create_publisher<geometry_msgs::msg::TransformStamped>("/soccer/t_eye2foot" + topic_suffix, rclcpp::QoS(10));
     }
+    const auto start_ms = SteadyTimeMs();
+    last_rgb_message_ms_.store(start_ms);
+    last_depth_ms_.store(start_ms);
+    image_watchdog_ = create_wall_timer(std::chrono::seconds(1), [this] { CheckImageStreams(); });
 }
 
-void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg::Detections &detection_msg) {
+void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg::Detections &detection_msg,
+                             std::uint64_t frame) {
     static uint64_t detection_frame_count = 0;
     ++detection_frame_count;
     const bool print_camera_positions = (detection_frame_count % 10 == 0);
@@ -464,6 +514,8 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     } else {
         depth_float = depth;
     }
+    const bool valid_depth_image = !depth_float.empty() && depth_float.type() == CV_32FC1 &&
+                                   depth_float.size() == color.size();
 
     // The received transform maps camera optical coordinates directly to base.
     // Restore camera -> foot for intersections with the ground plane (z = 0).
@@ -479,6 +531,15 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
 
     // inference
     auto detections = detector_->Inference(color);
+    const auto class_count = YoloV8Detector::kClassLabels.size();
+    detections.erase(std::remove_if(detections.begin(), detections.end(),
+                                    [class_count](const DetectionRes &detection) {
+                                        return detection.class_id < 0 ||
+                                               static_cast<size_t>(detection.class_id) >= class_count;
+                                    }),
+                     detections.end());
+    std::size_t ball_candidate_count = 0;
+    float highest_ball_confidence = 0.0F;
     std::cout << detections.size() << " objects detected." << std::endl;
 
     auto get_estimator = [&](const std::string &class_name) {
@@ -493,54 +554,39 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         }
     };
 
-    std::vector<robot_vision::DetectionRes> filtered_detections;
-    if (enable_post_process_ && !detections.empty()) {
-        // filter detections with different confidence
-        if (!confidence_map_.empty()) {
-            for (auto &detection : detections) {
-                auto classname = classnames_[detection.class_id];
-                if (detection.confidence < confidence_map_[classname]) {
-                    continue;
-                }
-                filtered_detections.push_back(detection);
+    const auto ball_confidence = confidence_map_.find("Ball");
+    const float close_ball_confidence = ball_confidence == confidence_map_.end()
+        ? kDefaultBallConfidence : ball_confidence->second;
+    const float ball_confidence_floor = std::min(close_ball_confidence, kDistantBallConfidence);
+    std::vector<soccer_vision::DetectionRes> filtered_detections;
+    filtered_detections.reserve(detections.size());
+    for (const auto &detection : detections) {
+        if (YoloV8Detector::kClassLabels[detection.class_id] == "Ball") {
+            ++ball_candidate_count;
+            highest_ball_confidence = std::max(highest_ball_confidence, detection.confidence);
+            // Discard only balls that cannot pass either distance-dependent threshold.
+            if (!(detection.confidence >= ball_confidence_floor)) {
+                continue;
             }
-        } else {
-            filtered_detections = detections;
+        } else if (enable_post_process_ && !confidence_map_.empty() &&
+                   detection.confidence < confidence_map_[classnames_[detection.class_id]]) {
+            continue;
         }
-
-        // keep the highest ball detections
-        if (single_ball_assumption_) {
-            std::vector<robot_vision::DetectionRes> ball_detections;
-            std::vector<robot_vision::DetectionRes> filtered_detections_bk = filtered_detections;
-            filtered_detections.clear();
-
-            for (const auto &detection : filtered_detections_bk) {
-                if (classnames_[detection.class_id] == "Ball") {
-                    ball_detections.push_back(detection);
-                } else {
-                    filtered_detections.push_back(detection);
-                }
-            }
-
-            if (ball_detections.size() > 1) {
-                std::cout << "Multiple ball detections found, keeping the one with highest confidence." << std::endl;
-                auto max_ball_detection = *std::max_element(ball_detections.begin(), ball_detections.end(),
-                                                            [](const robot_vision::DetectionRes &a, const robot_vision::DetectionRes &b) {
-                                                                return a.confidence < b.confidence;
-                                                            });
-                filtered_detections.push_back(max_ball_detection);
-            } else {
-                filtered_detections.insert(filtered_detections.end(), ball_detections.begin(), ball_detections.end());
-            }
-        }
-    } else {
-        filtered_detections = detections;
+        filtered_detections.push_back(detection);
     }
 
-    // Publish one Ball message for every detection frame. A zero-confidence
-    // message represents "no ball in this frame". Use the same
-    // ground-plane projection for distant balls and a depth-derived ball center
-    // in base coordinates for nearby balls.
+    if (single_ball_assumption_) {
+        // Try the highest-confidence ball first, then try the next if it fails the position checks.
+        const auto first_ball = std::stable_partition(
+            filtered_detections.begin(), filtered_detections.end(), [](const DetectionRes &detection) {
+                return YoloV8Detector::kClassLabels[detection.class_id] != "Ball";
+            });
+        std::stable_sort(first_ball, filtered_detections.end(), [](const DetectionRes &a, const DetectionRes &b) {
+            return a.confidence > b.confidence;
+        });
+    }
+
+    // Zero confidence means there is no new ball position in this frame.
     vision_interface::msg::Ball ball_msg;
     ball_msg.header = detection_msg.header;
     ball_msg.x = 0.0;
@@ -550,15 +596,27 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     constexpr double kBallMaxX = 15.0;
     constexpr double kBallConfMargin = 15.0;
     constexpr double kBallRangeHyst = 1.0;
+    bool has_ball_detection = false;
     bool has_ball_pick = false;
     double best_ball_conf = 0.0;
     double best_ball_range = 0.0;
+    cv::Rect published_ball_box;
+    float published_ball_threshold = 0.0F;
+    const char *published_ball_size_check = "N/A";
+    const char *published_ball_source = "N/A";
 
-    std::vector<robot_vision::DetectionRes> detections_for_display;
+    std::vector<soccer_vision::DetectionRes> detections_for_display;
     for (auto &detection : filtered_detections) {
         vision_interface::msg::DetectedObject detection_obj;
 
         detection.class_name = detector_->kClassLabels[detection.class_id];
+        if (detection.class_name == "PenaltyPoint" || detection.class_name == "Shoe") {
+            continue;
+        }
+        const bool is_ball = detection.class_name == "Ball";
+        if (is_ball && single_ball_assumption_ && has_ball_detection) {
+            continue;
+        }
 
         // Estimate a target position directly in camera_optical_frame. The
         // detector runs on the color image, so this requires a depth image that
@@ -622,23 +680,19 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         cv::Point2f selected_uv;
         Pose pose_obj_by_color_foot = pose_estimator->EstimateByColor(p_eye2foot, detection, color, &selected_uv);
         detection_obj.target_uv = {selected_uv.x, selected_uv.y};
-        const bool valid_depth_image = !depth_float.empty() && depth_float.type() == CV_32FC1 &&
-                                       depth_float.size() == color.size();
+        const Pose pose_obj_by_color_base = p_foot2base * pose_obj_by_color_foot;
+        detection_obj.position_projection = pose_obj_by_color_base.getTranslationVec();
+        const auto &projection = detection_obj.position_projection;
+        const double projected_ball_range = is_ball
+            ? std::hypot(static_cast<double>(projection[0]), static_cast<double>(projection[1])) : 0.0;
+        const bool skip_ball_size = std::isfinite(projected_ball_range) && projected_ball_range > kBallSizeCheckDistance;
         const auto ball_estimator = std::dynamic_pointer_cast<BallPoseEstimator>(pose_estimator);
-        const float ball_x_foot = pose_obj_by_color_foot.getTranslationVec()[0];
-        if (detection.class_name == "Ball" && ball_estimator &&
-            std::isfinite(ball_x_foot) && ball_x_foot >= ball_estimator->filter_distance() &&
-            RejectProjectedBallSize(detection, p_eye2foot, pose_obj_by_color_foot,
-                                    intr_, ball_estimator->radius(),
-                                    ball_estimator->projected_radius_tolerance())) {
-            continue;
-        }
-        const bool near_ball = detection.class_name == "Ball" && ball_estimator &&
-                               std::isfinite(ball_x_foot) &&
-                               ball_x_foot < ball_estimator->filter_distance();
+        const bool near_ball = ball_estimator &&
+                               std::isfinite(projected_ball_range) &&
+                               projected_ball_range < ball_estimator->filter_distance();
         cv::Point3f center_camera;
         auto ball_fit_status = BallPoseEstimator::CenterFitStatus::Unavailable;
-        if (near_ball && valid_depth_image && synced_data.depth_data.timestamp > 0.0 &&
+        if (near_ball && !skip_ball_size && valid_depth_image && synced_data.depth_data.timestamp > 0.0 &&
             std::abs(timestamp - synced_data.depth_data.timestamp) <= 0.1) {
             ball_fit_status = ball_estimator->EstimateCenterInCamera(
                 detection, color, depth_float, center_camera);
@@ -647,16 +701,13 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
                                      ball_estimator->projected_radius_tolerance(), center_camera);
             }
         }
-        // RadiusMismatch 只说明“深度球心不可信”（贴脚时球与脚一起被框进去、bbox 长边偏大），
-        // 不代表检测无效：直接丢整帧会让推球阶段成批断流，球龄超 300 ms 后触发 Kick abort
-        // （40 号机实测 8/12 次 abort 由此引起）。保留检测，近距球位回退 position_projection。
-        if (near_ball &&
-            ball_fit_status != BallPoseEstimator::CenterFitStatus::Valid) {
-            static uint64_t near_depth_fallback_count = 0;
-            if (++near_depth_fallback_count % 30 == 1) {
-                std::clog << "[ball] near-range depth center unavailable, fallback to color projection (n="
-                          << near_depth_fallback_count << ")" << std::endl;
-            }
+        // 近球深度拟合失败（包括半径不匹配）时保留检测，回退颜色地面投影。
+        // 回退仍检查投影有效性，但不再用球框尺寸拒绝近球；远球尺寸规则保持不变。
+        if (ball_estimator && ball_fit_status != BallPoseEstimator::CenterFitStatus::Valid &&
+            RejectBallProjection(detection, p_eye2foot, pose_obj_by_color_foot, intr_,
+                                 ball_estimator->radius(), ball_estimator->projected_radius_tolerance(),
+                                 !near_ball && !skip_ball_size)) {
+            continue;
         }
         cv::Point3f near_ball_center_base;
         bool has_near_ball_center_base = false;
@@ -671,12 +722,20 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
                                             std::isfinite(near_ball_center_base.z);
             }
         }
+        const double bx = has_near_ball_center_base ? near_ball_center_base.x : projection[0];
+        const double by = has_near_ball_center_base ? near_ball_center_base.y : projection[1];
+        const double ball_range = is_ball ? std::hypot(bx, by) : 0.0;
+        const float min_confidence = ball_range > kBallConfidenceDistance
+            ? kDistantBallConfidence : close_ball_confidence;
+        if (is_ball && (!std::isfinite(ball_range) || !(detection.confidence >= min_confidence))) {
+            continue;
+        }
         Pose pose_obj_by_depth_foot;
-        if (!near_ball && (detection.class_name != "Ball" || valid_depth_image)) {
+        // EstimateByDepth can also check the fitted ball size within filter_distance().
+        if (!near_ball && (!is_ball || valid_depth_image) &&
+            (!ball_estimator || !skip_ball_size || projected_ball_range > ball_estimator->filter_distance())) {
             pose_obj_by_depth_foot = pose_estimator->EstimateByDepth(p_eye2foot, detection, color, depth_float);
         }
-        Pose pose_obj_by_color_base = p_foot2base * pose_obj_by_color_foot;
-        detection_obj.position_projection = pose_obj_by_color_base.getTranslationVec();
 
         if (detection.class_name == "Ball") {
             cv::Point3f position_base;
@@ -743,14 +802,7 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         detection_obj.ymax = detection.bbox.y + detection.bbox.height;
         detection_obj.label = detection.class_name;
 
-        // 球位口径：近距且深度球心可信 -> 球心；否则一律回退颜色地面投影。
-        // 不能因为近距拟合失败就不发 /ball：RL 侧把 confidence=0 当作“本拍看不见球”。
-        const bool use_near_center = near_ball && has_near_ball_center_base;
-        if (detection_obj.label == "Ball" &&
-            detection_obj.position_projection.size() >= 2) {
-            const double bx = use_near_center ? near_ball_center_base.x : detection_obj.position_projection[0];
-            const double by = use_near_center ? near_ball_center_base.y : detection_obj.position_projection[1];
-            const double ball_range = std::hypot(bx, by);
+        if (is_ball) {
             const double conf = detection_obj.confidence;
             if (std::isfinite(bx) && std::isfinite(by) &&
                 bx >= kBallMinX && bx <= kBallMaxX &&
@@ -763,6 +815,10 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
                 ball_msg.x = bx;
                 ball_msg.y = by;
                 ball_msg.confidence = conf;
+                published_ball_box = detection.bbox;
+                published_ball_threshold = min_confidence;
+                published_ball_size_check = !ball_estimator ? "未配置" : skip_ball_size ? "跳过" : "通过";
+                published_ball_source = has_near_ball_center_base ? "深度球心" : "RGB地面投影";
             }
         }
 
@@ -777,6 +833,21 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         // publish detection
         detection_msg.detected_objects.push_back(detection_obj);
         detections_for_display.push_back(detection);
+        if (is_ball) {
+            has_ball_detection = true;
+        }
+    }
+
+    if (!has_ball_detection) {
+        vision_interface::msg::DetectedObject missing_ball;
+        missing_ball.label = "Ball";
+        missing_ball.confidence = 0.0;
+        missing_ball.position_confidence = 0;
+        missing_ball.position = {0.0F, 0.0F, 0.0F};
+        missing_ball.position_projection = missing_ball.position;
+        const float unavailable = std::numeric_limits<float>::quiet_NaN();
+        missing_ball.position_cam = {unavailable, unavailable, unavailable};
+        detection_msg.detected_objects.push_back(missing_ball);
     }
 
     // compute corner points positision
@@ -794,6 +865,61 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     // publish msg
     detection_pub_->publish(detection_msg);
     ball_pub_->publish(ball_msg);
+    const auto depth_check_ms = SteadyTimeMs();
+    const bool depth_stream_timed_out = use_depth_ &&
+        depth_check_ms - last_depth_ms_.load() >= kImageStreamTimeoutMs;
+    if (use_depth_) last_depth_check_ms_.store(depth_check_ms);
+    const char *depth_status = !use_depth_ ? "已关闭" : depth.empty() ? "缺失" :
+        !valid_depth_image ? "格式或尺寸无效" : depth_stream_timed_out ? "已配对(流超时)" : "已配对";
+    std::ostringstream frame_log;
+    frame_log << FramePrefix(frame, &detection_msg.header.stamp, "正常")
+              << " 深度=" << depth_status
+              << std::fixed << std::setprecision(1) << " 深度时差=";
+    if (!depth.empty() && synced_data.depth_data.timestamp > 0.0) {
+        frame_log << -depth_time_diff << "ms";
+    } else {
+        frame_log << "N/A";
+    }
+    frame_log << " 球框内有效深度=";
+    if (has_ball_pick && valid_depth_image) {
+        const cv::Rect roi = published_ball_box & cv::Rect(0, 0, depth_float.cols, depth_float.rows);
+        if (roi.empty()) {
+            frame_log << "N/A";
+        } else {
+            std::size_t valid_pixels = 0;
+            for (int row = roi.y; row < roi.y + roi.height; ++row) {
+                const auto *pixels = depth_float.ptr<float>(row);
+                valid_pixels += std::count_if(pixels + roi.x, pixels + roi.x + roi.width, [](float depth_m) {
+                    return std::isfinite(depth_m) && depth_m > 0.05F && depth_m < 20.0F;
+                });
+            }
+            frame_log << 100.0 * valid_pixels / roi.area() << '%';
+        }
+    } else {
+        frame_log << "N/A";
+    }
+    WritePoseInfo(frame_log, synced_data.pose_sync);
+    frame_log << " 帧结果=已推理 Ball候选=" << ball_candidate_count;
+    if (has_ball_pick) {
+        frame_log << std::setprecision(2) << " 置信度=" << ball_msg.confidence / 100.0
+                  << " 使用阈值=" << published_ball_threshold
+                  << " 尺寸检查=" << published_ball_size_check
+                  << " 已发布 base_xy=(" << ball_msg.x << ", " << ball_msg.y << ")m"
+                  << " 距离=" << best_ball_range << "m 来源=" << published_ball_source;
+    } else {
+        frame_log << std::setprecision(2) << " 置信度=" << ball_msg.confidence
+                  << " 使用阈值=N/A 尺寸检查=N/A 已发布=无球"
+                  << " base_xy=(" << ball_msg.x << ", " << ball_msg.y << ")m";
+        if (ball_candidate_count > 0) {
+            frame_log << std::setprecision(2) << " 最高候选置信度=" << highest_ball_confidence;
+        }
+    }
+    run_log_.Write(RunLogLevel::Info, frame_log.str());
+    if (use_depth_ && (!valid_depth_image || depth_stream_timed_out)) {
+        LogMissingImageWarning(run_log_, frame, "深度", missing_depth_frames_);
+    } else {
+        missing_depth_frames_ = 0;
+    }
     std::cout << std::endl;
 
     {
@@ -815,7 +941,7 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         const double img_ts = detection_msg.header.stamp.sec +
                               static_cast<double>(detection_msg.header.stamp.nanosec) * 1e-9;
         const double min_interval = 1.0 / static_cast<double>(publish_det_img_fps_);
-        const bool publish_this_frame = publish_det_img_ && det_img_pub_ &&
+        const bool publish_this_frame = publish_det_img_ && detection_img_pub_ &&
             (det_img_last_ts_ < 0.0 || img_ts - det_img_last_ts_ >= min_interval);
 
         // Keep the local window at the input resolution. The published image
@@ -852,7 +978,7 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
                 img_msg.header = detection_msg.header;
                 img_msg.format = "jpeg";
                 img_msg.data.assign(jpeg.begin(), jpeg.end());
-                det_img_pub_->publish(img_msg);
+                detection_img_pub_->publish(img_msg);
                 det_img_last_ts_ = img_ts;
             }
         }
@@ -872,71 +998,115 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     }
 }
 
+bool VisionNode::GetSyncedColorData(DataSyncer &syncer, const cv::Mat &image,
+                                   const builtin_interfaces::msg::Time &stamp, SyncedDataBlock &synced_data) {
+    const ColorDataBlock color_data(image, stamp);
+    if (offline_mode_) {
+        synced_data = syncer.getSyncedDataBlock(ColorDataBlock(image, color_data.timestamp));
+        return true;
+    }
+    if (color_data.timestamp_ns > 0) {
+        synced_data = syncer.getSyncedDataBlock(color_data);
+        if (synced_data.pose_data.timestamp_ns > 0) return true;
+    }
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Skipping RGB frame without a valid image stamp or a synchronized /robot/head_to_base pose.");
+    return false;
+}
+
+void VisionNode::CheckImageStreams() {
+    const auto now_ms = SteadyTimeMs();
+    const auto check_stream = [&](const char *name, const std::string &topic, std::int64_t last_frame_ms,
+                                  bool &stream_missing, bool using_frame_warnings) {
+        const auto elapsed_ms = now_ms - last_frame_ms;
+        const bool missing = elapsed_ms >= kImageStreamTimeoutMs;
+        if (missing == stream_missing) return;
+        stream_missing = missing;
+        const std::string status = std::string(name) + (missing ? "=获取超时 时长=" + std::to_string(elapsed_ms) + "ms"
+                                                                : "=已恢复");
+        run_log_.Write(missing && !using_frame_warnings ? RunLogLevel::Warning : RunLogLevel::Info,
+                       status + " 话题=" + topic);
+    };
+    check_stream("RGB", color_topic_, last_rgb_message_ms_.load(), rgb_stream_missing_, false);
+    if (use_depth_) {
+        // With active RGB processing, the per-frame depth warning already covers this outage.
+        const auto last_depth_check_ms = last_depth_check_ms_.load();
+        const bool checking_depth_per_frame = last_depth_check_ms > 0 &&
+            now_ms - last_depth_check_ms < kImageStreamTimeoutMs;
+        check_stream("深度", depth_topic_, last_depth_ms_.load(), depth_stream_missing_, checking_depth_per_frame);
+    }
+}
+
+void VisionNode::LogMissingRgb(std::uint64_t frame, const std::string &frame_result) {
+    run_log_.Write(RunLogLevel::Info, frame_result);
+    LogMissingImageWarning(run_log_, frame, "RGB", missing_rgb_frames_);
+}
+
+void VisionNode::ProcessColorFrame(const cv::Mat &image, const std_msgs::msg::Header &header, std::uint64_t frame) {
+    if (image.empty()) {
+        LogMissingRgb(frame, FramePrefix(frame, &header.stamp, "空图像") + " 帧结果=跳过");
+        return;
+    }
+    missing_rgb_frames_ = 0;
+
+    SyncedDataBlock synced_data;
+    if (!GetSyncedColorData(*data_syncer_, image, header.stamp, synced_data)) {
+        std::ostringstream line;
+        const bool invalid_stamp = header.stamp.sec < 0 || (header.stamp.sec == 0 && header.stamp.nanosec == 0);
+        line << FramePrefix(frame, &header.stamp, invalid_stamp ? "时间戳无效" : "正常")
+             << " 深度=未配对";
+        WritePoseInfo(line, synced_data.pose_sync);
+        line << " 帧结果=跳过";
+        run_log_.Write(RunLogLevel::Info, line.str());
+        return;
+    }
+
+    vision_interface::msg::Detections detection_msg;
+    detection_msg.header = header;
+    ProcessData(synced_data, detection_msg, frame);
+}
+
 void VisionNode::ColorCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg) {
-    std::cout << "new color for det received" << std::endl;
-    auto start = std::chrono::system_clock::now();
+    last_rgb_message_ms_.store(SteadyTimeMs());
+    const auto frame = ++rgb_frame_count_;
     if (!msg) {
-        std::cerr << "empty image message." << std::endl;
+        LogMissingRgb(frame, FramePrefix(frame, nullptr, "空消息") + " 帧结果=跳过");
+        return;
+    }
+    if (msg->data.empty()) {
+        LogMissingRgb(frame, FramePrefix(frame, &msg->header.stamp, "空图像") + " 帧结果=跳过");
         return;
     }
 
     cv::Mat img;
     try {
         img = toCVMat(*msg);
-    } catch (std::exception &e) {
-        std::cerr << "cv_bridge exception: " << e.what() << std::endl;
+        if (!img.empty() && msg->encoding == "rgb8") {
+            cv::cvtColor(img, img, cv::COLOR_RGB2BGR);
+        }
+    } catch (const std::exception &error) {
+        LogMissingRgb(frame, FramePrefix(frame, &msg->header.stamp, "解码失败") + " 帧结果=跳过 原因=" + error.what());
         return;
     }
-
-    if (msg->encoding == "rgb8") {
-        cv::cvtColor(img, img, cv::COLOR_RGB2BGR);
-    }
-
-    vision_interface::msg::Detections detection_msg;
-    detection_msg.header = msg->header;
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-
-    // get synced data
-    SyncedDataBlock synced_data = data_syncer_->getSyncedDataBlock(ColorDataBlock(img, timestamp));
-    
-    ProcessData(synced_data, detection_msg);
-    auto end = std::chrono::system_clock::now();
-    std::cout << "color callback takes: " << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count()
-              << "ms" << std::endl;
+    ProcessColorFrame(img, msg->header, frame);
 }
 
 void VisionNode::CompressedColorCallback(const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
-    std::cout << "new compressed color for det received" << std::endl;
-    auto start = std::chrono::system_clock::now();
+    last_rgb_message_ms_.store(SteadyTimeMs());
+    const auto frame = ++rgb_frame_count_;
     if (!msg) {
-        std::cerr << "empty compressed image message." << std::endl;
+        LogMissingRgb(frame, FramePrefix(frame, nullptr, "空消息") + " 帧结果=跳过");
         return;
     }
 
     cv::Mat img;
     try {
-        // Decode compressed image
         img = cv::imdecode(cv::Mat(msg->data), cv::IMREAD_COLOR);
-        if (img.empty()) {
-            std::cerr << "Failed to decode compressed image" << std::endl;
-            return;
-        }
-    } catch (std::exception &e) {
-        std::cerr << "decode exception: " << e.what() << std::endl;
+    } catch (const std::exception &error) {
+        LogMissingRgb(frame, FramePrefix(frame, &msg->header.stamp, "解码失败") + " 帧结果=跳过 原因=" + error.what());
         return;
     }
-
-    vision_interface::msg::Detections detection_msg;
-    detection_msg.header = msg->header;
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-
-    // get synced data
-    SyncedDataBlock synced_data = data_syncer_->getSyncedDataBlock(ColorDataBlock(img, timestamp));
-    
-    ProcessData(synced_data, detection_msg);
-    auto end = std::chrono::system_clock::now();
-    std::cout << "compressed color callback takes: " << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count()
-              << "ms" << std::endl;
+    ProcessColorFrame(img, msg->header, frame);
 }
 
 void VisionNode::ProcessSegmentationData(SyncedDataBlock &synced_data, vision_interface::msg::LineSegments &field_line_segs_msg) {
@@ -955,14 +1125,8 @@ void VisionNode::ProcessSegmentationData(SyncedDataBlock &synced_data, vision_in
 
     // inference
     auto segmentations = segmentor_->Inference(color);
-    std::vector<SegmentationRes> field_line_segmentations;
     std::vector<FieldLineSegment> field_line_segs;
     for (auto &seg : segmentations) {
-        // 单类模型（seg_261112）配 -1 不过滤；多类模型由 field_line_class_id 指定类别。
-        if (field_line_class_id_ >= 0 && seg.class_id != field_line_class_id_) {
-            continue;
-        }
-        field_line_segmentations.push_back(seg);
         auto line_segs = FitFieldLineSegments(p_eye2foot, intr_, seg.contour, line_segment_area_threshold_);
         for (auto line_seg : line_segs) {
             float inlier_precentage = static_cast<float>(line_seg.inlier_count) / line_seg.contour_2d_points.size();
@@ -986,7 +1150,7 @@ void VisionNode::ProcessSegmentationData(SyncedDataBlock &synced_data, vision_in
 
     field_line_pub_->publish(field_line_segs_msg);
     if (show_seg_) {
-        cv::Mat img_out = YoloV8Segmentor::DrawSegmentation(color, field_line_segmentations);
+        cv::Mat img_out = YoloV8Segmentor::DrawSegmentation(color, segmentations);
         img_out = DrawFieldLineSegments(img_out, field_line_segs);
         cv::imshow("Segmentation", img_out);
         cv::waitKey(1);
@@ -1020,10 +1184,8 @@ void VisionNode::SegmentationCallback(const sensor_msgs::msg::Image::ConstShared
 
     vision_interface::msg::LineSegments field_line_segs_msg;
     field_line_segs_msg.header = msg->header;
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-
-    // get synced data
-    SyncedDataBlock synced_data = seg_data_syncer_->getSyncedDataBlock(ColorDataBlock(img, timestamp));
+    SyncedDataBlock synced_data;
+    if (!GetSyncedColorData(*seg_data_syncer_, img, msg->header.stamp, synced_data)) return;
     ProcessSegmentationData(synced_data, field_line_segs_msg);
 }
 
@@ -1052,72 +1214,52 @@ void VisionNode::CompressedSegmentationCallback(const sensor_msgs::msg::Compress
 
     vision_interface::msg::LineSegments field_line_segs_msg;
     field_line_segs_msg.header = msg->header;
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-
-    // get synced data
-    SyncedDataBlock synced_data = seg_data_syncer_->getSyncedDataBlock(ColorDataBlock(img, timestamp));
+    SyncedDataBlock synced_data;
+    if (!GetSyncedColorData(*seg_data_syncer_, img, msg->header.stamp, synced_data)) return;
     ProcessSegmentationData(synced_data, field_line_segs_msg);
 }
 
+void VisionNode::StoreDepthImage(const cv::Mat &image, const builtin_interfaces::msg::Time &stamp) {
+    if (image.empty() || (image.depth() != CV_16U && image.depth() != CV_32F)) {
+        run_log_.Write(RunLogLevel::Info, "深度=空图像或格式无效 话题=" + depth_topic_);
+        return;
+    }
+    last_depth_ms_.store(SteadyTimeMs());
+    data_syncer_->AddDepth(DepthDataBlock(image, stamp));
+}
+
 void VisionNode::DepthCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg) {
-    std::cout << "new depth received" << std::endl;
-    // cv_bridge::CvImagePtr cv_ptr;
+    if (!msg) {
+        run_log_.Write(RunLogLevel::Info, "深度=空消息 话题=" + depth_topic_);
+        return;
+    }
+    if (msg->data.empty()) {
+        run_log_.Write(RunLogLevel::Info, "深度=空图像 话题=" + depth_topic_);
+        return;
+    }
     cv::Mat img;
     try {
-        // TODO(SS): check if the image is 16-bit for zed camera
-        // cv_ptr = cv_bridge::toCvCopy(msg, sensor_msgs::image_encodings::TYPE_16UC1);
         img = toCVMat(*msg).clone();
-    } catch (std::exception &e) {
-        std::cerr << "cv_bridge exception " << e.what() << std::endl;
+    } catch (const std::exception &error) {
+        run_log_.Write(RunLogLevel::Info, std::string("深度=解码失败 原因=") + error.what());
         return;
     }
-
-    if (img.empty()) {
-        std::cerr << "empty image recevied." << std::endl;
-        return;
-    }
-
-    // Check if the image is indeed 16-bit
-    if (img.depth() != CV_16U && img.depth() != CV_32F) {
-        std::cerr << "image is either 16u or 32f." << std::endl;
-        return;
-    }
-
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-    data_syncer_->AddDepth(DepthDataBlock(img, timestamp));
-    // seg_data_syncer_->AddDepth(DepthDataBlock(img, timestamp));
+    StoreDepthImage(img, msg->header.stamp);
 }
 
 void VisionNode::CompressedDepthCallback(const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
-    std::cout << "new compressed depth received" << std::endl;
+    if (!msg) {
+        run_log_.Write(RunLogLevel::Info, "深度=空消息 话题=" + depth_topic_);
+        return;
+    }
     cv::Mat img;
     try {
-        cv::Mat compressed_data = cv::Mat(msg->data);
-        img = cv::imdecode(compressed_data, cv::IMREAD_ANYDEPTH);
-        
-        if (img.empty()) {
-            std::cerr << "Failed to decode compressed depth image" << std::endl;
-            return;
-        }
-    } catch (std::exception &e) {
-        std::cerr << "decode exception " << e.what() << std::endl;
+        img = cv::imdecode(cv::Mat(msg->data), cv::IMREAD_ANYDEPTH);
+    } catch (const std::exception &error) {
+        run_log_.Write(RunLogLevel::Info, std::string("深度=解码失败 原因=") + error.what());
         return;
     }
-
-    if (img.empty()) {
-        std::cerr << "empty image received." << std::endl;
-        return;
-    }
-
-    // Check if the image is indeed 16-bit or 32-bit float
-    if (img.depth() != CV_16U && img.depth() != CV_32F) {
-        std::cerr << "image must be either 16u or 32f." << std::endl;
-        return;
-    }
-
-    double timestamp = msg->header.stamp.sec + static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
-    data_syncer_->AddDepth(DepthDataBlock(img, timestamp));
-    // seg_data_syncer_->AddDepth(DepthDataBlock(img, timestamp));
+    StoreDepthImage(img, msg->header.stamp);
 }
 
 void VisionNode::PoseTFCallBack(const geometry_msgs::msg::TransformStamped::SharedPtr msg) {
@@ -1128,31 +1270,22 @@ void VisionNode::PoseTFCallBack(const geometry_msgs::msg::TransformStamped::Shar
     seg_data_syncer_->AddPose(PoseDataBlock(p_eye2base, timestamp));
 }
 
-void VisionNode::PoseCallBack(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+void VisionNode::PoseCallBack(const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
     if (!msg) return;
-    // 时间戳：仍用本机 now()，暂不用 msg->header.stamp。zl 侧 stamp 是板端时钟，
-    // 板子与 NX 各自 NTP 同步但不同源（2026-11-11 实测偏差约 40~200 ms 量级），
-    // 而图像时间戳是本机 now()，直接改用板端 stamp 会让位姿/图像同步整体平移。
-    // 时钟同源（同一主机或启用 chrony/PTP 对齐）后再切成 header.stamp。
-    const auto current_time = pose_use_message_stamp_ ? rclcpp::Time(msg->header.stamp) : this->get_clock()->now();
-    double timestamp = static_cast<double>(current_time.nanoseconds()) * 1e-9;
-
-    float x = msg->pose.position.x;
-    float y = msg->pose.position.y;
-    float z = msg->pose.position.z;
-    float qx = msg->pose.orientation.x;
-    float qy = msg->pose.orientation.y;
-    float qz = msg->pose.orientation.z;
-    float qw = msg->pose.orientation.w;
-    Pose p_eye2base(x, y, z, qx, qy, qz, qw);
-    data_syncer_->AddPose(PoseDataBlock(p_eye2base, timestamp));
-    seg_data_syncer_->AddPose(PoseDataBlock(p_eye2base, timestamp));
+    const auto &position = msg->pose.position;
+    const auto &orientation = msg->pose.orientation;
+    Pose p_eye2base(position.x, position.y, position.z,
+                    orientation.x, orientation.y, orientation.z, orientation.w);
+    const PoseDataBlock pose_data(p_eye2base, msg->header.stamp);
+    if (pose_data.timestamp_ns <= 0) return;
+    data_syncer_->AddPose(pose_data);
+    seg_data_syncer_->AddPose(pose_data);
 
     if (!offline_mode_) {
         Pose p_base2foot(0.0F, 0.0F, base_height_above_foot_, 0.0F, 0.0F, 0.0F);
         Pose p_eye2foot = p_base2foot * p_eye2base;
         auto tf_msg = p_eye2foot.toRosTFMsg();
-        tf_msg.header.stamp = builtin_interfaces::msg::Time(current_time);
+        tf_msg.header.stamp = msg->header.stamp;
         tf_msg.header.frame_id = "foot";
         tf_msg.child_frame_id = "camera_optical_frame";
 
@@ -1275,4 +1408,4 @@ void VisionNode::CameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPt
     }
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

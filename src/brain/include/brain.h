@@ -1,6 +1,9 @@
 #pragma once
 
 #include <string>
+#include <atomic>
+#include "kick_lane.h"
+#include <mutex>
 #include <rclcpp/rclcpp.hpp>
 #include <opencv2/opencv.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -41,6 +44,9 @@
 
 #include "brain_config.h"
 #include "ball_estimator.h"
+#include "ball_observation_filter.h"
+#include "kickoff_wait.h"
+#include "own_kickoff.h"
 #include "brain_data.h"
 #include "brain_log.h"
 #include "brain_tree.h"
@@ -87,6 +93,14 @@ public:
     // 球速估计器（2026-11-16）：data->ball 只有“最近一次检测的位置 + 时间戳”，没有速度。
     // 每拍把连续检测帧拟合成场系球速，供门将预判过线点、判定球位是否陈旧（写黑盒见 updateBallEstimate）。
     BallEstimator ballEstimator;
+    BallObservationFilter ballObservationFilter;
+    KickoffWait kickoffWait;
+    OwnKickoff ownKickoff;
+    bool gcDropBall = false;
+    struct LocalBallOdom { int64_t stampNs = 0; double x = 0.0, y = 0.0; };
+    LocalBallOdom localBallOdom;
+    std::mutex localBallOdomMutex;
+    std::atomic<bool> ballEstimatorResetRequested{false};
 
     // Constructor: create ROS2 node (nodeName handled in implementation)
     Brain();
@@ -96,15 +110,13 @@ public:
     // Initialize operations, only need to be called once in the main function. If the
     // initialization process does not meet expectations, an exception can be thrown to
     // terminate the program.
-    void init(const FieldDimensions *field_override = nullptr,
-              const std::vector<FieldMarker> &markers = {});
+    void init();
 
     // Called in the ROS2 loop
     void tick();
 
     // Handle special states, such as kickoff, free kick, etc.
     void handleSpecialStates();
-    void observeRestartTouch();
 
     void registerLocatorNodes(BT::BehaviorTreeFactory &factory)
     {
@@ -345,13 +357,17 @@ public:
      */
     bool applySeparationBackoff();
 
+    // 只在自动 PLAY 的前锋分支使用，不改变门将防守优先级及队内报文格式。
+    bool teammateKickLane(kick_lane::Lane &lane, int &owner);
+    bool calcKickLaneYieldVelocity(const Point &target, double &vx, double &vy, double &vtheta);
+
     /**
-     * @brief 起脚前队友门：最近存活队友是否挡在出球方向（kickDir）的扇形内。
+     * @brief 起脚前队友门：贴身扇形或以球为起点的有限长度出球通道内有新鲜队友。
      *
      * 实测（2026-11-12，39/45 双前锋）：一台 adjust 超时兜底强行起脚时，另一台距其 0.41 m，
      * Kick / RLVisionKick 全程没有任何队友判据，球直接从队友身上过。判据取「我→队友」方位
      * 与 kickDir 的夹角：夹角小说明队友站在我出球的那条线上。
-     * 调用方应据此把 decision 从 kick 降级为 adjust（由 Adjust 先侧移让开）。
+     * 接应者主动退出通道；起脚者保持原有降级，通道清空 250ms 后才放行。
      *
      * @param clearDist double, 队友距离小于该值算挡路（默认 0.8）
      * @param coneRad double, 出球方向两侧的判定半角（默认 1.05 rad ≈ 60°）
@@ -368,8 +384,14 @@ public:
     void agentCommandCallback(const std_msgs::msg::String::SharedPtr msg);
 
 private:
-    int last_game_phase_ = -1;
-    void loadConfig(const FieldDimensions *field_override);
+    kick_lane::Lane kickLaneCache_;
+    kick_lane::YieldState kickLaneYield_;
+    int kickLaneOwner_=-1;
+    double kickLaneSeen_=-1.0, kickLaneLog_=-1.0;
+    double kickLaneBlockedAt_=-1.0, kickLaneGateLog_=-1.0;
+    int kickLaneBlocker_=-1;
+    double kickLaneBlockerDist_=0;
+    void loadConfig();
 
     void updateBallMemory();
 
@@ -380,6 +402,7 @@ private:
 
     void updateObstacleMemory();
 
+    void updateKickoffMemory();
 
     void updateMemory();
 
@@ -422,6 +445,7 @@ private:
 
 
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joySubscription;
+    rclcpp::Subscription<game_controller_interface::msg::GameControlData>::SharedPtr gameControlSubscription;
     rclcpp::Subscription<vision_interface::msg::Detections>::SharedPtr detectionsSubscription;
     rclcpp::Subscription<vision_interface::msg::LineSegments>::SharedPtr subFieldLine;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr imageCameraInfoSubscription;
@@ -503,5 +527,6 @@ private:
     // ----- agent related -----
     // In agent mode, subscribe to parameter changes and handle callbacks
     std::shared_ptr<rclcpp::ParameterEventHandler> param_subscriber_;
+    std::shared_ptr<rclcpp::ParameterCallbackHandle> team_id_handle_;
     std::shared_ptr<rclcpp::ParameterCallbackHandle> player_role_handle_;
 };

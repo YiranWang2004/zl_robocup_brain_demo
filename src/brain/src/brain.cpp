@@ -1,4 +1,3 @@
-#include "game_controller_v20.h"
 #include <iostream>
 #include <string>
 #include <fstream> 
@@ -6,6 +5,8 @@
 #include <yaml-cpp/yaml.h>
 
 #include "brain.h"
+#include "motion_safety.h"
+#include "ball_ownership.h"
 #include "utils/print.h"
 #include "utils/math.h"
 #include "utils/misc.h"
@@ -31,11 +32,11 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<bool>(GAME_AGENT_MODE_PARAM, false);
     // player_id parameter validation
     rcl_interfaces::msg::ParameterDescriptor player_id_desc;
-    player_id_desc.description = "player_id must be an integer between 1 and 20";
+    player_id_desc.description = "player_id must be an integer between 1 and 11";
     player_id_desc.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER;
     player_id_desc.integer_range.resize(1);
     player_id_desc.integer_range[0].from_value = 1;
-    player_id_desc.integer_range[0].to_value = MAX_NUM_PLAYERS;
+    player_id_desc.integer_range[0].to_value = HL_MAX_NUM_PLAYERS;
     player_id_desc.integer_range[0].step = 1;
     declare_parameter<int>("game.player_id", 29);
     declare_parameter<string>("game.field_type", "");
@@ -106,6 +107,14 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("robot.head_arb_dedup_rad", 0.01);   // 与上一条目标相差小于此不重发
     declare_parameter<double>("robot.head_sweep_interval_ms", 550.0);  // 扫场每点驻留（夹 ≥500）
 
+    // 默认保留原 Assist；仅 speed_profile=high 的启动覆盖启用。
+    declare_parameter<bool>("strategy.assist_fast_return", false);
+    declare_parameter<double>("strategy.assist_fast_vx_limit", 2.2);
+    declare_parameter<bool>("strategy.kick_lane_enabled", true);
+    declare_parameter<double>("strategy.kick_lane_length", 3.5);
+    declare_parameter<double>("strategy.kick_lane_half_width", 0.30);
+    declare_parameter<double>("strategy.kick_lane_prepare_range", 1.4);
+    declare_parameter<double>("strategy.kick_lane_yield_speed", 0.45);
     declare_parameter<double>("strategy.ball_confidence_threshold", 50.0);   
     declare_parameter<double>("strategy.ball_memory_timeout", 3.0);
     declare_parameter<double>("strategy.tm_ball_dist_threshold", 3.0);
@@ -150,6 +159,26 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<bool>("strategy.use_move_block", true);
     declare_parameter<double>("strategy.move_block_msecs", 2000.0);
     declare_parameter<bool>("strategy.enable_auto_visual_kick", false);
+    declare_parameter<double>("strategy.ball_filter_alpha", 0.65);
+    declare_parameter<double>("strategy.ready_robot_clearance_m", 0.85);
+    declare_parameter<double>("strategy.ready_settle_s", 0.4);
+    declare_parameter<double>("strategy.kick_activation_timeout_s", 4.0);
+    declare_parameter<double>("strategy.visual_kick_handoff_max", 0.55);
+    declare_parameter<double>("strategy.visual_kick_handoff_ball_yaw", 0.80);
+    declare_parameter<double>("strategy.visual_kick_handoff_body_yaw", 0.90);
+    declare_parameter<bool>("strategy.visual_kick_full_field", true);
+    declare_parameter<double>("strategy.ready_turn_limit", 0.9);
+    declare_parameter<double>("strategy.search_turn_speed", 0.7);
+    declare_parameter<double>("strategy.search_walk_speed", 0.45);
+    declare_parameter<double>("strategy.gk_intercept_gain", 1.8);
+    declare_parameter<double>("strategy.gk_claim_inner_range", 3.);
+    declare_parameter<double>("strategy.gk_claim_outer_range", 2.6);
+    declare_parameter<bool>("strategy.gk_visual_clearance", true);
+    declare_parameter<double>("strategy.gk_clear_chase_speed", 1.6);
+    declare_parameter<double>("strategy.gk_clear_near_range", 1.0);
+    declare_parameter<double>("strategy.gk_clear_handoff_max", 0.50);
+    declare_parameter<double>("strategy.gk_clear_direction_tolerance", 0.40);
+    declare_parameter<double>("strategy.gk_clear_body_tolerance", 0.60);
     declare_parameter<bool>("strategy.enable_auto_visual_defend", false);
 
     declare_parameter<bool>("strategy.power_shoot.enable", false);
@@ -167,7 +196,7 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("strategy.cooperation.ball_control_cost_threshold", 10.0);
 
     declare_parameter<int>("obstacle_avoidance.depth_sample_step", 16);
-    declare_parameter<double>("obstacle_avoidance.obstacle_min_height", 0.15);
+    declare_parameter<double>("obstacle_avoidance.obstacle_min_height", 0.53);
     declare_parameter<double>("obstacle_avoidance.grid_size", 0.2);
     declare_parameter<double>("obstacle_avoidance.max_x", 0.2);
     declare_parameter<double>("obstacle_avoidance.max_y", 0.2);
@@ -175,7 +204,7 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("obstacle_avoidance.exclusion_y", 0.4);
     declare_parameter<double>("obstacle_avoidance.ball_exclusion_radius", 0.3);
     declare_parameter<double>("obstacle_avoidance.ball_exclusion_height", 0.3);
-    declare_parameter<double>("obstacle_avoidance.occupancy_threshold", 5.0);
+    declare_parameter<double>("obstacle_avoidance.occupancy_threshold", 15.0);
     declare_parameter<double>("obstacle_avoidance.collision_threshold", 0.5);
     declare_parameter<double>("obstacle_avoidance.safe_distance", 2.0);
     declare_parameter<double>("obstacle_avoidance.avoid_secs", 3.0);
@@ -200,6 +229,16 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("obstacle_avoidance.speed_envelope_margin", 0.35);
     declare_parameter<double>("obstacle_avoidance.speed_envelope_tm_margin", 0.70);
     declare_parameter<double>("obstacle_avoidance.speed_envelope_field_margin", 0.60);
+    // 全行为的基础接近速度保护，独立于 Chase/Assist 主动绕行；无观测不代表无障碍。
+    declare_parameter<bool>("motion_safety.enabled", true);
+    declare_parameter<bool>("motion_safety.depth_guard_enabled", true);
+    declare_parameter<bool>("motion_safety.robot_guard_enabled", true);
+    declare_parameter<double>("motion_safety.robot_confidence_threshold", 50.0);
+    declare_parameter<double>("motion_safety.teammate_min_separation", 0.85);
+    declare_parameter<double>("motion_safety.teammate_max_age_ms", 300.0);
+    declare_parameter<double>("motion_safety.obstacle_clearance", 0.55);
+    declare_parameter<double>("motion_safety.deceleration", 2.5);
+    declare_parameter<double>("motion_safety.reaction_s", 0.25);
     declare_parameter<bool>("obstacle_avoidance.avoid_during_kick", false);
     declare_parameter<double>("obstacle_avoidance.kick_ao_safe_dist", 1.0);
     // base 原点（torso_link）-> 地面的 +z 偏置，必须与 zl 侧 head_to_base 原点离地高度一致；
@@ -235,7 +274,11 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<double>("locator.trace_interval_sec", 0.1);
 
     declare_parameter<bool>("enable_com", true);
-    declare_parameter<string>("team_communication.broadcast_ip", "255.255.255.255");
+    // Multi-instance: several teammates run on one host (same IP). The teammate table is
+    // keyed by playerId and every player gets its own unicast port (30000 + teamId + playerId).
+    declare_parameter<bool>("comm.multi_instance", false);
+    // MuJoCo 多队同机仿真：仅回环 UDP，独立端口段；实机默认关闭。
+    declare_parameter<bool>("comm.mujoco_local_only", false);
 
     // 相机话题/内参以 vision.yaml 为准；以下仅为 vision.yaml 缺失时的兜底值（实机 RealSense 命名）
     declare_parameter<string>("vision.image_camera_info_topic", "/camera/camera/color/camera_info");
@@ -245,7 +288,6 @@ Brain::Brain() : rclcpp::Node("brain_node")
     declare_parameter<string>("vision.depth_qos", "reliable");
 
 
-    declare_parameter<int>("game_control_port", gc20::data_port);
     declare_parameter<string>("game_control_ip", "0.0.0.0");
 
     declare_parameter<string>("tree_file_path", "");
@@ -265,11 +307,11 @@ Brain::~Brain()
 
 }
 
-void Brain::init(const FieldDimensions *field_override, const std::vector<FieldMarker> &markers)
+void Brain::init()
 {
     
     config = std::make_shared<BrainConfig>(this);
-    loadConfig(field_override);
+    loadConfig();
 
     data = std::make_shared<BrainData>();
     locator = std::make_shared<Locator>();
@@ -280,25 +322,6 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
     visualizer = std::make_shared<VisualizationPublisher>(this);
 
     locator->init(config->fieldDimensions, config->get_min_marker_count(), config->get_max_residual());
-    if (!markers.empty()) {
-        locator->fieldMarkers = markers;
-        const auto old_markings = std::move(config->mapMarkings);
-        config->mapMarkings.clear();
-        for (const auto &marker : markers) {
-            const std::string type = marker.type == 'L'   ? "LCross"
-                                     : marker.type == 'T' ? "TCross"
-                                     : marker.type == 'X' ? "XCross"
-                                                          : "PenaltyPoint";
-            auto name = type + "_" + std::to_string(config->mapMarkings.size());
-            for (const auto &old : old_markings) {
-                if (old.type == type && std::hypot(old.x - marker.x, old.y - marker.y) < .2) {
-                    name = old.name;
-                    break;
-                }
-            }
-            config->mapMarkings.push_back({marker.x, marker.y, type, name});
-        }
-    }
 
    
     tree->init();
@@ -307,7 +330,7 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
     client->init(config->get_robot_name());
 
     
-    if (config->get_enable_com()) communication->initTeamCommunication();
+    communication->initCommunication();
 
     data->lastSuccessfulLocalizeTime = get_clock()->now();
     data->timeLastDet = get_clock()->now();
@@ -318,7 +341,7 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
 
     
     auto now = get_clock()->now();
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         data->tmStatus[i].isAlive = false;
         data->tmStatus[i].timeLastCom = now;
     }
@@ -387,7 +410,28 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
     if (get_parameter(GAME_AGENT_MODE_PARAM).as_bool()) {
         RCLCPP_INFO(get_logger(), "Running in agent mode, subscribing game state");
 
+        RCLCPP_INFO(get_logger(), "Running in agent mode, subscribing team_id changes");
         param_subscriber_ = std::make_shared<rclcpp::ParameterEventHandler>(this);
+
+        auto team_id_cb = [this](const rclcpp::Parameter &p) {
+            RCLCPP_INFO(this->get_logger(), "[team_id_subscripter] team_id changed to %ld", p.as_int());
+            if (!this->communication->isTeamChanged()) {
+                RCLCPP_INFO(this->get_logger(), "[team_id_subscripter] team_id not changed, no need to re-init communication");
+                return;
+            }
+            this->communication.reset();
+            RCLCPP_INFO(this->get_logger(), "[team_id_subscripter] communication reset success");
+            // Recreate communication object
+            this->communication = std::make_shared<BrainCommunication>(this);
+            this->communication->initCommunication();
+            // Reset teammates communication status
+            auto now = get_clock()->now();
+            for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+                this->data->tmStatus[i].isAlive = false;
+                this->data->tmStatus[i].timeLastCom = now;
+            }
+            RCLCPP_INFO(this->get_logger(), "[team_id_subscripter] communication re-init success");
+        };
 
         auto player_role_cb = [this](const rclcpp::Parameter &p) {
             RCLCPP_INFO(this->get_logger(), "[player_role_subscripter] role from %s changed to %s",
@@ -396,6 +440,7 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
             tree->setEntry<string>("player_role", config->get_player_role());
         };
 
+        team_id_handle_ = param_subscriber_->add_parameter_callback("game.team_id", team_id_cb);
         player_role_handle_ = param_subscriber_->add_parameter_callback("game.player_role", player_role_cb);
 
         // agent mode does not have referee, force clear penalty status to allow
@@ -407,7 +452,7 @@ void Brain::init(const FieldDimensions *field_override, const std::vector<FieldM
     publishFieldDimensions();
 }
 
-void Brain::loadConfig(const FieldDimensions *field_override)
+void Brain::loadConfig()
 {
     // 相机话题与内参以 vision.yaml 为准（实机单一来源）：brain 只读不写，
     // 未提供时回退到 vision.* 参数，保证不部署视觉时仍能启动。
@@ -420,7 +465,7 @@ void Brain::loadConfig(const FieldDimensions *field_override)
         RCLCPP_WARN(get_logger(),
                     "vision_config_path %s not exists, camera topics/intrinsics fall back to brain params",
                     visionConfigPath.c_str());
-        config->handle(field_override);
+        config->handle();
         std::ostringstream oss;
         config->print(oss);
         prtDebug(oss.str());
@@ -499,7 +544,7 @@ void Brain::loadConfig(const FieldDimensions *field_override)
                 config->depthCameraFx, config->depthCameraFy,
                 config->get_base_height_m());
 
-    config->handle(field_override);
+    config->handle();
 
     // playerRole [striker, goal_keeper]
     string _playerRole = config->get_player_role();
@@ -558,17 +603,11 @@ void Brain::tick()
     
     updateMemory();
     handleSpecialStates();
-    communication->updateTeamCommunication();
     handleCooperation();
     // 球速估计必须在 handleCooperation 之后：球源 LOCAL↔TM 切换、本机确认锁都在那一步落定，
     // 这里才拿得到本拍最终的 data->ball。
     updateBallEstimate();
-    observeRestartTouch();
 
-    const int restartKind = data->ownRestart.kind();
-    const bool indirect = restartKind == gc20::indirect || restartKind == gc20::throw_in;
-    const bool ownRestartActive = data->ownRestart.controls(config->get_player_id(), data->liveCount, indirect);
-    tree->setEntry<bool>("own_restart_active", ownRestartActive);
     tree->tick();
 
     // 头部指令收口（2026-11-17）：本拍所有节点的 requestHead 在这里仲裁后只下发一次。
@@ -576,12 +615,13 @@ void Brain::tick()
     client->flushHead();
 
     // 贴身脱离兜底：放在行为树之后，压过本拍任何节点下发的速度
-    if (!ownRestartActive) applySeparationBackoff();
+    applySeparationBackoff();
     // 指令-位移一致性观测（只报警不改速度）
     client->checkStuck();
 
     // 上报本 tick 实际执行的行为树策略链（UI 展示用；变更时发布 + 2s 心跳）
     publishBrainStrategy();
+    communication->updateGameControllerStatus();
 }
 
 void Brain::handleSpecialStates() {
@@ -589,25 +629,21 @@ void Brain::handleSpecialStates() {
     const double KICKOFF_DURATION = 10.0; 
     string gameState = tree->getEntry<string>("gc_game_state");
     bool isKickoffSide = tree->getEntry<bool>("gc_is_kickoff_side");
+    string gameSubStateType = tree->getEntry<string>("gc_game_sub_state_type");
+    string gameSubState = tree->getEntry<string>("gc_game_sub_state");
     bool isFreekickKickoffSide = tree->getEntry<bool>("gc_is_sub_state_kickoff_side");
     auto now = get_clock()->now();
 
-    if (get_parameter(GAME_AGENT_MODE_PARAM).as_bool()) {
-        if (gameState == "SET" && isKickoffSide) {
-            data->isKickingOff = true;
-            data->kickoffStartTime = now;
-        } else if (msecsSince(data->kickoffStartTime) > KICKOFF_DURATION * 1000) {
-            data->isKickingOff = false;
-        }
-    }
+    // 本方开球完成由 updateKickoffMemory 的连续球位证据决定。
+    if (gameState == "SET" && isKickoffSide) data->kickoffStartTime = now;
 
-    const bool wasTakingRestart = data->isFreekickKickingOff;
-    data->isFreekickKickingOff = gameState == "PLAY" && isFreekickKickoffSide &&
-        !tree->getEntry<bool>("gc_play_stopped") &&
-        (tree->getEntry<int>("gc_set_play") != gc20::none ||
-         data->realGameSubState == "PENALTYSHOOT");
-    if (data->isFreekickKickingOff && !wasTakingRestart)
+    if (gameState == "PLAY" && gameSubStateType == "FREE_KICK" && isFreekickKickoffSide) {
+        data->isFreekickKickingOff = true;
         data->freekickKickoffStartTime = now;
+    } else if (msecsSince(data->freekickKickoffStartTime) > KICKOFF_DURATION * 1000) {
+        data->isFreekickKickingOff = false;
+        data->isDirectShoot = false;
+    }
 
     static int lastScore = 0;
     if (data->score > lastScore) {
@@ -648,7 +684,7 @@ void Brain::handleCooperation() {
     
     // Determine the number of alive teammates on the field based on referee data and log it
     int gcAliveCount = 0; 
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++)
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++)
     {
         if (data->penalty[i] == PENALTY_NONE) {
             gcAliveCount++;
@@ -659,7 +695,7 @@ void Brain::handleCooperation() {
     // Process teammate information. If no information is received from a teammate for a long
     // time, or the teammate is in a penalty state according to the referee, the teammate is
     // considered offline. Then get the indices of all online teammates.
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue; // Skip self
 
         if (
@@ -887,7 +923,7 @@ void Brain::handleCooperation() {
     // 跳变会短时改变排序，逐拍比较会出现双 LEAD / 双无 LEAD 各约 3%、lead 3.4 s 易手一次。
     // 候选结论连续保持 LEAD_SWITCH_HOLD_MS 才真正换手，输入持续偏离时仍能一拍内收敛。
     constexpr double LEAD_SWITCH_HOLD_MS = 200.0;
-    const bool desiredLead = !teammateBetter;
+    const bool desiredLead = data->tmImInVisualKick || !teammateBetter;
     if (desiredLead != data->tmImLead) {
         if (!leadSwitchPending || leadSwitchTarget != desiredLead) {
             leadSwitchPending = true;
@@ -993,6 +1029,7 @@ void Brain::updateMemory()
     updateBallMemory();
     updateRobotMemory();
     updateObstacleMemory();
+    updateKickoffMemory();
 }
 
 void Brain::updateObstacleMemory() {
@@ -1006,7 +1043,7 @@ void Brain::updateObstacleMemory() {
         // 小写 "ball" 是本节点自己插入的球（data->ball.label），大写 "Ball" 是视觉标签；
         // 两者都要剔除，否则 READY 期间球会在障碍表里逐拍累积。
         if (obs.label == "Ball" || obs.label == "ball") continue; 
-        if (msecsSince(obs.timePoint) > OBS_EXPIRE_TIME)  continue; 
+        if (!motion_safety::recent(msecsSince(obs.timePoint), OBS_EXPIRE_TIME)) continue;
 
 
         updateRelativePos(obs);
@@ -1018,11 +1055,17 @@ void Brain::updateObstacleMemory() {
         (config->get_enable_obstacle_avoidance() && isFreekickStartPlacing())
         || tree->getEntry<string>("gc_game_state") == "READY"
     ) {
+        // 旧球位不能在每拍被重新抬成障碍。规则禁区由摆位规划处理，感知球只使用新鲜观测。
         // READY/罚球摆位时不许碰球，把球当障碍。但球的 confidence 是 0-100 的检测分，
         // 与深度栅格“单帧落格点数”不是一套量纲，这里抬到阈值之上，避免被格点阈值误杀。
-        auto ballObs = data->ball;
-        ballObs.confidence = max(ballObs.confidence, config->get_occupancy_threshold() + 1.0);
-        obs_new.push_back(ballObs);
+        if (data->ball.confidence > 0.0 &&
+            motion_safety::recent(msecsSince(data->ball.timePoint), kBallFreshMs) &&
+            std::isfinite(data->ball.posToRobot.x) && std::isfinite(data->ball.posToRobot.y)) {
+            auto ballObs = data->ball;
+            ballObs.label = "ball";
+            ballObs.confidence = max(ballObs.confidence, config->get_occupancy_threshold() + 1.0);
+            obs_new.push_back(ballObs);
+        }
     }
 
     data->setObstacles(obs_new);
@@ -1056,10 +1099,26 @@ void Brain::updateBallEstimate()
 {
     // 球位来源切换（LOCAL↔TM，两套场系差 0.7~1.4 m）时整段重置：
     // 否则交接瞬间的位置跳变会被拟合成几 m/s 的假速度，门将据此算出毫无意义的过线点。
-    if (tree->getEntry<bool>("ball_src_guard")) ballEstimator.reset();
+    if (ballEstimatorResetRequested.exchange(false) || tree->getEntry<bool>("ball_src_guard")) ballEstimator.reset();
 
-    const double ageMs = msecsSince(data->ball.timePoint);
-    ballEstimator.update(data->ball, data->ballDetected, ageMs,
+    // 本次估计全程使用同一帧快照，避免新坐标与旧时间戳交叉。
+    GameObject estimateBall = data->ball;
+    const double ageMs = msecsSince(estimateBall.timePoint);
+    // 本地观测在连续 odom 系拟合；队友球先逆变换，来源交接已有 reset。
+    LocalBallOdom localSample;
+    { std::lock_guard<std::mutex> lock(localBallOdomMutex); localSample = localBallOdom; }
+    if (!ballPosFromTeammate && !config->get_gt_ball_enabled() && localSample.stampNs != 0 &&
+        localSample.stampNs == estimateBall.timePoint.nanoseconds()) {
+        estimateBall.posToField.x = localSample.x;
+        estimateBall.posToField.y = localSample.y;
+    } else {
+        const double dx = estimateBall.posToField.x - data->odomToField.x;
+        const double dy = estimateBall.posToField.y - data->odomToField.y;
+        const double a = data->odomToField.theta;
+        estimateBall.posToField.x = cos(a)*dx + sin(a)*dy;
+        estimateBall.posToField.y = -sin(a)*dx + cos(a)*dy;
+    }
+    ballEstimator.update(estimateBall, data->ballDetected, ageMs,
                          get_parameter_or("strategy.ball_est_window_s", 0.35),
                          get_parameter_or("strategy.ball_est_max_speed", 6.0),
                          get_parameter_or("strategy.ball_est_min_samples", 3),
@@ -1069,9 +1128,10 @@ void Brain::updateBallEstimate()
     // 速度只在“球位仍在 kBallFreshMs 内”时对外有效：过了新鲜窗位置本身就是旧值，再叠加速度
     // 只会把误差做大，消费端应退回保守站位（见 GoToGoalBlockingPosition）。
     // 不另判 data->ballDetected：视觉 30 Hz 的单帧掉帧不应让速度逐拍失效，球龄才是真判据。
-    const bool valid = est.valid && ageMs <= kBallFreshMs;
-    tree->setEntry<double>("ball_vel_x", valid ? est.vx : 0.0);
-    tree->setEntry<double>("ball_vel_y", valid ? est.vy : 0.0);
+    const bool valid = est.valid && ageMs >= 0.0 && ageMs <= kBallFreshMs;
+    const double a = data->odomToField.theta;
+    tree->setEntry<double>("ball_vel_x", valid ? cos(a)*est.vx - sin(a)*est.vy : 0.0);
+    tree->setEntry<double>("ball_vel_y", valid ? sin(a)*est.vx + cos(a)*est.vy : 0.0);
     tree->setEntry<double>("ball_speed", valid ? est.speed : 0.0);
     tree->setEntry<double>("ball_age_ms", ageMs);
     tree->setEntry<bool>("ball_est_valid", valid);
@@ -1093,6 +1153,55 @@ void Brain::updateRobotMemory() {
     }
 
     data->setRobots(newRobots);
+}
+
+void Brain::updateKickoffMemory() {
+    const string state = tree->getEntry<string>("gc_game_state");
+    const string subType = tree->getEntry<string>("gc_game_sub_state_type");
+    const string sub = tree->getEntry<string>("gc_game_sub_state");
+    // 坠球在PLAY立即成为活球；不能套用防守开球10秒等待。
+    if ((gcDropBall && subType == "NONE") || state == "INITIAL" || state == "END") {
+        kickoffWait.clear();
+        ownKickoff.reset(); data->isKickingOff=false;
+        tree->setEntry<bool>("wait_for_opponent_kickoff", false);
+        return;
+    }
+    const GameObject sample = data->ball;
+    const double age = msecsSince(sample.timePoint);
+    const bool valid = data->ballDetected && !ballPosFromTeammate && age >= 0.0 && age <= kBallFreshMs;
+    LocalBallOdom cached;
+    { std::lock_guard<std::mutex> lock(localBallOdomMutex); cached = localBallOdom; }
+    double x = cached.x, y = cached.y;
+    if (config->get_gt_ball_enabled() || cached.stampNs != sample.timePoint.nanoseconds()) {
+        const double dx = sample.posToField.x - data->odomToField.x;
+        const double dy = sample.posToField.y - data->odomToField.y;
+        const double a = data->odomToField.theta;
+        x = cos(a)*dx + sin(a)*dy; y = -sin(a)*dx + cos(a)*dy;
+    }
+    const bool own=tree->getEntry<bool>("gc_is_kickoff_side") && subType=="NONE";
+    const bool wasPending=ownKickoff.pending;
+    if(!own) ownKickoff.reset();
+    else if(state=="READY" || state=="SET") {
+        if(!wasPending)ownKickoff.reset();
+        ownKickoff.prepare(valid,x,y,sample.range,sample.timePoint.nanoseconds());
+    } else if(state=="PLAY") ownKickoff.update(valid,x,y,sample.timePoint.nanoseconds());
+    data->isKickingOff=ownKickoff.pending;
+    if(wasPending!=ownKickoff.pending)
+        RCLCPP_INFO(get_logger(),"[own_kickoff] pending=%d reason=%s moved_frames=%d threshold=%.2f",
+            ownKickoff.pending,ownKickoff.pending?"prepare_walking_kick":"ball_moved_or_gc_reset",
+            ownKickoff.moved,ownKickoff.threshold);
+    const bool preparation =
+        (subType == "NONE" && (state == "SET" || state == "READY") &&
+         !tree->getEntry<bool>("gc_is_kickoff_side")) ||
+        (subType == "FREE_KICK" && (sub == "SET" || sub == "GET_READY") &&
+         !tree->getEntry<bool>("gc_is_sub_state_kickoff_side"));
+    const double now = get_clock()->now().seconds();
+    if (preparation) {
+        kickoffWait.prepare(now, valid, x, y, sample.range, sample.timePoint.nanoseconds());
+    } else if (state == "PLAY" && subType == "NONE") {
+        kickoffWait.update(now, valid, x, y, sample.timePoint.nanoseconds());
+    }
+    tree->setEntry<bool>("wait_for_opponent_kickoff", kickoffWait.waiting);
 }
 
 vector<double> Brain::getGoalPostAngles(const double margin)
@@ -1182,7 +1291,7 @@ void Brain::updateCostToKick() {
 
     // cost of bumping into teammates
     int selfIdx = config->get_player_id() - 1;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue; // Skip self
 
         auto status = data->tmStatus[i]; // Teammate status
@@ -1334,6 +1443,7 @@ bool Brain::isDefensing() {
 
 void Brain::calibrateOdom(double x, double y, double theta)
 {
+    const auto oldTransform = data->odomToField;
 
     double x_or, y_or, theta_or; // or = odom to robot
     x_or = -cos(data->robotPoseToOdom.theta) * data->robotPoseToOdom.x - sin(data->robotPoseToOdom.theta) * data->robotPoseToOdom.y;
@@ -1360,6 +1470,13 @@ void Brain::calibrateOdom(double x, double y, double theta)
         data->ball.posToField.x, data->ball.posToField.y, placeHolder 
     );
 
+    // 较大场地校正后禁止用旧坐标系的速度立刻踢球/拦截，重新积累短窗。
+    if (hypot(data->odomToField.x-oldTransform.x, data->odomToField.y-oldTransform.y) > 0.25 ||
+        abs(remainder(data->odomToField.theta-oldTransform.theta, 2*M_PI)) > 0.15) {
+        // 回调线程只提交重置请求，deque 由 tick 线程独占读写。
+        ballEstimatorResetRequested.store(true);
+        tree->setEntry<bool>("ball_est_valid", false);
+    }
     // robots
     auto robots = data->getRobots();
     for (int i = 0; i < robots.size(); i++) {
@@ -1495,111 +1612,176 @@ rclcpp::Time Brain::timePointFromHeader(std_msgs::msg::Header header) {
 }
 
 
-void Brain::gameControlCallback(const game_controller_interface::msg::GameControlData &msg)
+void Brain::gameControlCallback(const game_controller_interface::msg::GameControlData &wireMsg)
 {
-    if (get_parameter(GAME_AGENT_MODE_PARAM).as_bool() || !gc20::valid(msg)) return;
-    const int teamId = config->get_team_id();
-    const int playerId = config->get_player_id();
-    const auto ours = std::find_if(msg.teams.begin(), msg.teams.end(),
-        [teamId](const auto &team) { return team.team_number == teamId; });
-    if (ours == msg.teams.end() || playerId < 1 || playerId > MAX_NUM_PLAYERS) return;
-    const auto &theirs = msg.teams[ours == msg.teams.begin() ? 1 : 0];
-    const auto decision = gc20::interpret(msg, teamId);
-    const int phase = 2 * msg.game_phase + msg.first_half;
-    if (last_game_phase_ != -1 && phase != last_game_phase_) {
-        tree->setEntry<bool>("odom_calibrated", false);
-        data->ownRestart.reset();
-    }
-    last_game_phase_ = phase;
-
-    data->timeLastGamecontrolMsg = now();
-    tree->setEntry<bool>("gc_play_stopped", decision.stopped);
-    tree->setEntry<int>("gc_set_play", msg.set_play);
-    tree->setEntry<string>("gc_game_state", decision.state);
-    tree->setEntry<string>("gc_game_sub_state_type", decision.substate_type);
-    tree->setEntry<string>("gc_game_sub_state", decision.substate);
-    tree->setEntry<bool>("gc_is_kickoff_side", decision.our_restart);
-    tree->setEntry<bool>("gc_is_sub_state_kickoff_side", decision.our_restart);
-    tree->setEntry<bool>("wait_for_opponent_kickoff", decision.wait_for_ball_free);
-    tree->setEntry<bool>("penalty_kick_active", decision.penalty_in_play);
-    tree->setEntry<bool>("penalty_kick_defending", decision.penalty_in_play && !decision.our_restart);
-    const bool takingKickoff = decision.our_restart && !decision.stopped && msg.set_play == gc20::none &&
-        msg.game_phase != gc20::shootout &&
-        (msg.state == gc20::set || (msg.state == gc20::playing && msg.secondary_time > 0));
-    if (takingKickoff && !data->isKickingOff)
-        data->kickoffStartTime = now();
-    data->isKickingOff = takingKickoff;
-    data->realGameSubState = decision.restart;
-    data->isDirectShoot = decision.direct_shot;
-
-    data->liveCount = 0;
-    data->oppoLiveCount = 0;
-    const auto penaltyForBrain = [&](const auto &team, int index) -> int {
-        if (index >= msg.players_per_team || team.players[index].penalty == gc20::sent_off)
-            return gc20::substitute;
-        return team.players[index].penalty;
+    if (get_parameter(GAME_AGENT_MODE_PARAM).as_bool()) {
+        prtWarn("Agent mode, ignore game control");
+        return;
     };
-    for (int i = 0; i < MAX_NUM_PLAYERS; ++i) {
-        data->penalty[i] = penaltyForBrain(*ours, i);
-        data->oppoPenalty[i] = penaltyForBrain(theirs, i);
-        if (data->penalty[i] == gc20::unpenalized) ++data->liveCount;
-        if (data->oppoPenalty[i] == gc20::unpenalized) ++data->oppoLiveCount;
+    auto msg = wireMsg;
+    bool v20DirectShoot = false;
+    if (msg.version == 20) {
+        const auto mapped = gc_protocol::state_v20(msg.state, msg.stopped, msg.game_phase,
+            msg.set_play, msg.kick_off_team, config->get_team_id());
+        msg.state = mapped.primary;
+        msg.secondary_state = mapped.secondary;
+        msg.secondary_state_info[0] = msg.kick_off_team;
+        msg.secondary_state_info[1] = mapped.stage;
+        v20DirectShoot = mapped.direct_shoot;
     }
+    // 先核验本队与状态范围，不能让其他队的包部分覆盖本队比赛状态。
+    const int currentTeam = config->get_team_id();
+    const int currentPlayer = config->get_player_id();
+    if ((msg.teams[0].team_number != currentTeam && msg.teams[1].team_number != currentTeam)
+        || currentPlayer < 1 || currentPlayer > HL_MAX_NUM_PLAYERS) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "忽略不含本队或球员配置无效的裁判消息");
+        return;
+    }
+    if (msg.state > 4 || msg.secondary_state_info[1] > 2 ||
+        msg.teams[0].players.size() < HL_MAX_NUM_PLAYERS ||
+        msg.teams[1].players.size() < HL_MAX_NUM_PLAYERS) {
+        // 未支持的裁判状态按停止处理，不能越界读状态表或沿用上一拍 PLAY。
+        tree->setEntry<string>("gc_game_state", "UNKNOWN");
+        tree->setEntry<string>("gc_game_sub_state_type", "UNSUPPORTED");
+        tree->setEntry<string>("gc_game_sub_state", "STOP");
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "未知裁判状态，停止自主运动并等待有效消息");
+        return;
+    }
+    data->timeLastGamecontrolMsg = get_clock()->now();
+    // 使用已通过接收节点白名单和本队校验的报文源，自动选择回传版本及地址。
+    communication->setGameControllerPeer(msg.version, msg.source_ip);
 
-    const bool ownFreeKick = decision.our_restart && msg.game_phase != gc20::timeout &&
-        (msg.set_play == gc20::direct || msg.set_play == gc20::indirect ||
-         msg.set_play == gc20::throw_in || msg.set_play == gc20::goal_kick ||
-         msg.set_play == gc20::corner);
-    if (msg.state != gc20::playing || (!ownFreeKick && msg.set_play != gc20::none) ||
-        msg.game_phase == gc20::shootout) {
-        data->ownRestart.reset();
-        data->restartReceiver = 0;
-    } else if (ownFreeKick) {
-        const int goalkeeper = ours->goalkeeper > 0 && ours->goalkeeper <= msg.players_per_team
-            ? ours->goalkeeper : 1;
-        const auto eligible = [&](int player) {
-            return player >= 1 && player <= msg.players_per_team &&
-                   data->penalty[player - 1] == gc20::unpenalized;
-        };
-        // Use the same referee roster on every robot. Prefer the goalkeeper for
-        // goal kicks and a field player for other restarts.
-        int taker = eligible(goalkeeper) ? goalkeeper : 0;
-        if (msg.set_play != gc20::goal_kick || taker == 0) {
-            for (int player = 1; player <= msg.players_per_team; ++player) {
-                if (player != goalkeeper && eligible(player)) {
-                    taker = player;
-                    break;
-                }
-            }
-        }
-        if (data->ownRestart.awarded() && data->ownRestart.kind() == msg.set_play &&
-            eligible(data->ownRestart.taker())) {
-            taker = data->ownRestart.taker();
-        }
-        data->ownRestart.award(msg.set_play, decision.stopped, taker);
-        taker = data->ownRestart.taker();
-        data->restartReceiver = 0;
-        for (int player = 1; player <= msg.players_per_team; ++player) {
-            if (player == taker || !eligible(player)) continue;
-            data->restartReceiver = player;
-            if (player != goalkeeper) break;
-        }
+    // Handle primary game state
+    auto lastGameState = tree->getEntry<string>("gc_game_state"); // Primary game state
+    vector<string> gameStateMap = {
+        "INITIAL", // Initialization state, players prepare off the field
+        "READY",   // Ready state, players enter the field and move to their starting positions
+        "SET",     // Stop action, wait for the referee to start the game
+        "PLAY",    // Normal gameplay
+        "END"      // Game over
+    };
+
+    int teamId = config->get_team_id();
+    int playerId = config->get_player_id();
+    string gameState = gameStateMap[static_cast<int>(msg.state)];
+    tree->setEntry<string>("gc_game_state", gameState);
+    bool isKickOffSide = (msg.kick_off_team == teamId); // Whether our team is the kickoff side
+    tree->setEntry<bool>("gc_is_kickoff_side", isKickOffSide);
+    gcDropBall = msg.kick_off_team == DROPBALL;
+
+    // Handle secondary game state
+    string gameSubStateType;
+    data->isDirectShoot = false;  // 每个裁判包重新确定，避免上次直接任意球许可残留。
+    switch (static_cast<int>(msg.secondary_state)) {
+        case 0:
+            gameSubStateType = "NONE";
+            data->realGameSubState = "NONE";
+            break;
+        case 3:
+            gameSubStateType = "TIMEOUT"; // Includes both team timeouts and referee timeout
+            data->realGameSubState = "TIMEOUT";
+            break;
+        // Temporarily do not handle other states, except TIMEOUT, all are treated as FREE_KICK
+        case 4:
+            // gameSubStateType = "DIRECT_FREEKICK";
+            gameSubStateType = "FREE_KICK";
+            data->realGameSubState = "DIRECT_FREEKICK";
+            data->isDirectShoot = true;
+            break;
+        case 5:
+            // gameSubStateType = "INDIRECT_FREEKICK";
+            gameSubStateType = "FREE_KICK";
+            data->realGameSubState = "INDIRECT_FREEKICK";
+            break;
+        case 6:
+            // 罚球点球要求门将双脚贴门线等专门站位，不能执行普通任意球树。
+            // 专项策略尚未实现时保持停止，避免把门前1.5m拦截位置当合法点球站位。
+            gameSubStateType = "UNSUPPORTED";
+            data->realGameSubState = "PENALTY_KICK";
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                "罚球点球专项策略尚未实现，停止普通比赛动作");
+            break;
+        case 7:
+            // gameSubStateType = "CORNER_KICK";
+            gameSubStateType = "FREE_KICK";
+            data->realGameSubState = "CORNER_KICK";
+            break;
+        case 8:
+            // gameSubStateType = "GOAL_KICK";
+            gameSubStateType = "FREE_KICK";
+            data->realGameSubState = "GOAL_KICK";
+            data->isDirectShoot = true;
+            break;
+        case 9:
+            // gameSubStateType = "THROW_IN";
+            gameSubStateType = "FREE_KICK";
+            data->realGameSubState = "THROW_IN";
+            break;
+        default:
+            // 不把未实现的点球决胜、短暂停等状态擅自当普通任意球执行。
+            gameSubStateType = "UNSUPPORTED";
+            data->realGameSubState = "UNSUPPORTED";
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                "未支持的裁判次状态 %u，保持停止", static_cast<unsigned>(msg.secondary_state));
+            break;
+    }
+    vector<string> gameSubStateMap = {"STOP", "GET_READY", "SET"};                               // STOP: Stop; -> GET_READY: Move to offensive or defensive position; -> SET: Stand still
+    string gameSubState = gameSubStateMap[static_cast<int>(msg.secondary_state_info[1])];
+    tree->setEntry<string>("gc_game_sub_state_type", gameSubStateType);
+    tree->setEntry<string>("gc_game_sub_state", gameSubState);
+    bool isSubStateKickOffSide = (static_cast<int>(msg.secondary_state_info[0]) == teamId); // In the secondary state, whether our team is the kickoff side. For example, if the current secondary state is a free kick, whether our team is taking the free kick
+    tree->setEntry<bool>("gc_is_sub_state_kickoff_side", isSubStateKickOffSide);
+
+    // cout << "game state: " << gameState << " game sub state type: " << gameSubStateType << endl;
+    // Find team information
+    game_controller_interface::msg::TeamInfo myTeamInfo;
+    game_controller_interface::msg::TeamInfo oppoTeamInfo;
+    if (msg.teams[0].team_number == teamId) {
+        myTeamInfo = msg.teams[0];
+        oppoTeamInfo = msg.teams[1];
+    } else if (msg.teams[1].team_number == teamId) {
+        myTeamInfo = msg.teams[1];
+        oppoTeamInfo = msg.teams[0];
     } else {
-        const bool awarded = data->ownRestart.awarded();
-        data->ownRestart.release(now().nanoseconds());
-        if (awarded && data->ownRestart.touched() && data->ownRestart.taker() == playerId)
-            RCLCPP_INFO(get_logger(), "[restart] P%d hands off after Ball Free", playerId);
-        data->restartReceiver = 0;
+        // Our team is not included in the data packet, should not process further
+        prtErr(format("received invalid game controller message team0 %d, team1 %d, teamId %d",
+            msg.teams[0].team_number, msg.teams[1].team_number,teamId));
+        return;
     }
 
-    const bool wasPenalized = tree->getEntry<bool>("gc_is_under_penalty");
-    const bool penalized = gc20::is_penalized(msg, *ours, playerId);
-    tree->setEntry<bool>("gc_is_under_penalty", penalized);
-    if (penalized && !wasPenalized)
-        tree->setEntry<bool>("odom_calibrated", false);
-    data->score = ours->score;
-    data->oppoScore = theirs.score;
-    data->secsRemaining = msg.secs_remaining;
+    int liveCount = 0;
+    int oppoLiveCount = 0;
+    // Handle penalty state. penalty[playerId - 1] represents whether our player is in a
+    // penalty state. Handling penalty state means the player cannot move.
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        data->penalty[i] = static_cast<int>(myTeamInfo.players[i].penalty);
+        
+        if (static_cast<int>(myTeamInfo.players[i].red_card_count) > 0) {
+            data->penalty[i] = PENALTY_SUBSTITUTE;
+        }
+
+        if (data->penalty[i] == PENALTY_NONE) liveCount++;
+        data->oppoPenalty[i] = static_cast<int>(oppoTeamInfo.players[i].penalty);
+
+        if (static_cast<int>(oppoTeamInfo.players[i].red_card_count) > 0) {
+            data->oppoPenalty[i] = PENALTY_SUBSTITUTE;
+        }
+
+        if (data->oppoPenalty[i] == PENALTY_NONE) oppoLiveCount++;
+    }
+    data->liveCount = liveCount;
+    data->oppoLiveCount = oppoLiveCount;
+
+    bool lastIsUnderPenalty = tree->getEntry<bool>("gc_is_under_penalty");
+    bool isUnderPenalty = (data->penalty[playerId - 1] != PENALTY_NONE); // Whether the current robot is under penalty
+    tree->setEntry<bool>("gc_is_under_penalty", isUnderPenalty);
+    if (isUnderPenalty && !lastIsUnderPenalty) tree->setEntry<bool>("odom_calibrated", false); // If penalized, need to re-enter the field, thus need to re-localize
+
+    // FOR FUN Handle goal celebration waving logic
+    data->score = static_cast<int>(myTeamInfo.score);
+    data->oppoScore = static_cast<int>(oppoTeamInfo.score);
+    data->secsRemaining = msg.version == 20 ? msg.signed_secs_remaining : static_cast<int>(msg.secs_remaining);
+    if (v20DirectShoot) data->isDirectShoot = true;
 }
 
 void Brain::detectionsCallback(const vision_interface::msg::Detections &msg)
@@ -2112,7 +2294,31 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
         }
     }
 
-    auto now = this->get_clock()->now(); 
+    auto now = this->get_clock()->now();
+    GameObject acceptedBall;
+    if (indexRealBall >= 0) {
+        acceptedBall = ballObjs[indexRealBall];
+        const double age = (now - acceptedBall.timePoint).seconds();
+        const double a = data->robotPoseToOdom.theta;
+        const double ox = data->robotPoseToOdom.x + cos(a)*acceptedBall.posToRobot.x - sin(a)*acceptedBall.posToRobot.y;
+        const double oy = data->robotPoseToOdom.y + sin(a)*acceptedBall.posToRobot.x + cos(a)*acceptedBall.posToRobot.y;
+        if (age < -0.1 || age > 0.5 || !ballObservationFilter.observe(
+                acceptedBall.timePoint.seconds(), ox, oy,
+                get_parameter_or("strategy.ball_filter_alpha", 0.65))) {
+            indexRealBall = -1;
+        } else {
+            const double dx = ballObservationFilter.x()-data->robotPoseToOdom.x;
+            const double dy = ballObservationFilter.y()-data->robotPoseToOdom.y;
+            acceptedBall.posToRobot.x = cos(a)*dx + sin(a)*dy;
+            acceptedBall.posToRobot.y = -sin(a)*dx + cos(a)*dy;
+            acceptedBall.range = hypot(acceptedBall.posToRobot.x, acceptedBall.posToRobot.y);
+            acceptedBall.yawToRobot = atan2(acceptedBall.posToRobot.y, acceptedBall.posToRobot.x);
+            acceptedBall.pitchToRobot = atan2(config->get_robot_height(), acceptedBall.range);
+            updateFieldPos(acceptedBall);
+            { std::lock_guard<std::mutex> lock(localBallOdomMutex);
+              localBallOdom = {acceptedBall.timePoint.nanoseconds(), ballObservationFilter.x(), ballObservationFilter.y()}; }
+        }
+    }
 
     if (indexRealBall >= 0)
     { // Ball detected
@@ -2133,7 +2339,7 @@ void Brain::detectProcessBalls(const vector<GameObject> &ballObjs)
 
             data->ballDetected = true;
 
-            data->ball = ballObjs[indexRealBall];
+            data->ball = acceptedBall;
             data->ball.confidence = bestConfidence;
 
             tree->setEntry<bool>("ball_location_known", true);
@@ -2625,7 +2831,9 @@ double Brain::distToObstacle(double angle) {
     double collisionThreshold = config->get_collision_threshold();
 
     for (int i = 0; i < obs.size(); i++) {
-        if (obs[i].confidence < obstacleThreshold) continue;
+        if (!std::isfinite(obs[i].confidence) || obs[i].confidence < obstacleThreshold ||
+            !motion_safety::recent(msecsSince(obs[i].timePoint), config->get_obstacle_memory_msecs()) ||
+            !std::isfinite(obs[i].posToRobot.x) || !std::isfinite(obs[i].posToRobot.y)) continue;
 
         auto o = obs[i];
         Line line = {
@@ -2638,6 +2846,20 @@ double Brain::distToObstacle(double angle) {
             if (dist > 0 && dist < minDist) {
                 minDist = dist;
             }
+        }
+    }
+    // 视觉机器人检测与深度栅格互补：只接受新鲜、高置信度的身体坐标。
+    // 无深度时可避让已检测到的机器人，不能把视野外视为已确认安全。
+    if (get_parameter_or<bool>("motion_safety.robot_guard_enabled", true)) {
+        const double confidence = get_parameter_or<double>("motion_safety.robot_confidence_threshold", 50.0);
+        for (const auto &robot : data->getRobots()) {
+            if (!std::isfinite(robot.confidence) || robot.confidence < confidence ||
+                !motion_safety::recent(msecsSince(robot.timePoint), 300.0) ||
+                !std::isfinite(robot.posToRobot.x) || !std::isfinite(robot.posToRobot.y)) continue;
+            const double forward = robot.posToRobot.x*cos(angle) + robot.posToRobot.y*sin(angle);
+            const double lateral = -robot.posToRobot.x*sin(angle) + robot.posToRobot.y*cos(angle);
+            if (forward > 0.0 && std::fabs(lateral) < collisionThreshold)
+                minDist = std::min(minDist, forward);
         }
     }
     return minDist;
@@ -2673,10 +2895,18 @@ double Brain::speedEnvelopeCap(double headingRad, const char *tag) {
     // 2) 队友：最近存活队友的直线距离（让位仲裁另有一套，这里只做减速不干预方向）
     double tmDist = 1e9;
     const int selfIdx = config->get_player_id() - 1;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
-        if (i == selfIdx || !data->tmStatus[i].isAlive) continue;
-        const double d = norm(data->robotPoseToField.x - data->tmStatus[i].robotPoseToField.x,
-                              data->robotPoseToField.y - data->tmStatus[i].robotPoseToField.y);
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
+        const auto &peer = data->tmStatus[i];
+        if (i == selfIdx || !peer.isAlive ||
+            !motion_safety::recent(msecsSince(peer.timeLastCom), get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0)) ||
+            !std::isfinite(peer.robotPoseToField.x) || !std::isfinite(peer.robotPoseToField.y)) continue;
+        // 通道让位已检查整段队友净距；远离队友时不能再被无方向的距离包络锁停。
+        const double dxPeer=peer.robotPoseToField.x-data->robotPoseToField.x;
+        const double dyPeer=peer.robotPoseToField.y-data->robotPoseToField.y;
+        if(tag && std::string(tag)=="kick_lane" &&
+           dxPeer*cos(data->robotPoseToField.theta+headingRad)+
+           dyPeer*sin(data->robotPoseToField.theta+headingRad)<=0.0)continue;
+        const double d = norm(dxPeer,dyPeer);
         if (d < tmDist) tmDist = d;
     }
     if (tmDist < 1e8) {
@@ -2772,6 +3002,7 @@ bool Brain::calcSafeAvoidDir(double startAngle, double safeDist, double maxOffse
 }
 
 bool Brain::calcTeammateSeparationVelocity(double &vx, double &vy, double &vtheta, double rSep, double speed, double headingRad) {
+    if (!tree->getEntry<bool>("odom_calibrated")) return false;
     auto robotPose = data->robotPoseToField;
     auto ballPos = data->ball.posToField;
     int selfIdx = config->get_player_id() - 1;
@@ -2779,10 +3010,12 @@ bool Brain::calcTeammateSeparationVelocity(double &vx, double &vy, double &vthet
     // 找最近的存活队友（不跳过门将/lead：这类队友拥有优先权）
     double sepDist = 1e9;
     double sepDX = 0, sepDY = 0;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue;
         auto tmStatus = data->tmStatus[i];
-        if (!tmStatus.isAlive) continue;
+        if (!tmStatus.isAlive ||
+            !motion_safety::recent(msecsSince(tmStatus.timeLastCom), get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0)) ||
+            !std::isfinite(tmStatus.robotPoseToField.x) || !std::isfinite(tmStatus.robotPoseToField.y)) continue;
         double dx = robotPose.x - tmStatus.robotPoseToField.x;
         double dy = robotPose.y - tmStatus.robotPoseToField.y;
         double d = norm(dx, dy);
@@ -2852,11 +3085,7 @@ bool Brain::calcTeammateSeparationVelocity(double &vx, double &vy, double &vthet
         }
     }
 
-    Pose2D sepDir;
-    sepDir.x = cutX;
-    sepDir.y = cutY;
-    sepDir.theta = 0;
-    auto sepDir_r = data->field2robot(sepDir);
+    const auto sepDir_r = motion_safety::fieldVectorToBody({cutX, cutY}, robotPose.theta);
     double sepNorm = norm(sepDir_r.x, sepDir_r.y);
     if (sepNorm < 1e-6) return false;
     vx = speed * sepDir_r.x / sepNorm;
@@ -2868,6 +3097,7 @@ bool Brain::calcTeammateSeparationVelocity(double &vx, double &vy, double &vthet
 }
 
 bool Brain::calcChaseYieldVelocity(double &vx, double &vy, double &vtheta, double minBallRange, double rSep, double speed, double headingRad) {
+    if (!tree->getEntry<bool>("odom_calibrated")) return false;
     // Chase/Adjust 的单侧让位与 Assist 不同：先仲裁谁让，同一时刻只有一台在退（否则球无人
     // 跟）。距离 < HARD_YIELD_DIST 时不看 cost、按 player_id 大者退——两机比的是不同时刻的
     // cost，相差一档时结论不互补，可同时判“我不退”；≥ 门限仍按 (cost, player_id)。
@@ -2875,10 +3105,12 @@ bool Brain::calcChaseYieldVelocity(double &vx, double &vy, double &vtheta, doubl
     int selfIdx = config->get_player_id() - 1;
     double sepDist = 1e9;
     int nearIdx = -1;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue;
         auto &tmStatus = data->tmStatus[i];
-        if (!tmStatus.isAlive) continue;
+        if (!tmStatus.isAlive ||
+            !motion_safety::recent(msecsSince(tmStatus.timeLastCom), get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0)) ||
+            !std::isfinite(tmStatus.robotPoseToField.x) || !std::isfinite(tmStatus.robotPoseToField.y)) continue;
         double d = norm(robotPose.x - tmStatus.robotPoseToField.x, robotPose.y - tmStatus.robotPoseToField.y);
         if (d < sepDist) {
             sepDist = d;
@@ -2894,11 +3126,11 @@ bool Brain::calcChaseYieldVelocity(double &vx, double &vy, double &vtheta, doubl
     bool iYield = (nearTm.role == "goal_keeper"); // 门将有优先权，贴身时直接让
     if (!iYield) {
         if (hardGate) {
-            iYield = (nearIdx + 1) > config->get_player_id();
+            iYield = config->get_player_id() > (nearIdx + 1);
         } else {
             constexpr double YIELD_DEADBAND = 0.1;
             if (nearTm.cost < data->tmMyCost - YIELD_DEADBAND) iYield = true;
-            else if (fabs(nearTm.cost - data->tmMyCost) <= YIELD_DEADBAND) iYield = (nearIdx + 1) > config->get_player_id();
+            else if (fabs(nearTm.cost - data->tmMyCost) <= YIELD_DEADBAND) iYield = config->get_player_id() > (nearIdx + 1);
         }
     }
     if (!iYield) return false;
@@ -2926,22 +3158,34 @@ bool Brain::calcChaseYieldVelocity(double &vx, double &vy, double &vtheta, doubl
 
 bool Brain::applySeparationBackoff() {
     constexpr double ENTER_DIST = 0.80;   // 触发距离（2026-11-17 提速 2×：0.55→0.80，接近速度翻倍）
-    constexpr double OVERLAP_DIST = 0.45; // 真重叠：此时即使在起脚也强行分开
+    constexpr double OVERLAP_DIST = 0.45; // 普通行走踢球时真重叠才触发退让
     constexpr double EXIT_DIST = 1.10;    // 退出距离（滞回，防止退一步又贴回）
     constexpr double HOLD_MS = 600.0;
     constexpr double ACT_MS = 1000.0;
     constexpr double SPEED = 0.45;
-
-    // 只接管自动策略与正式比赛：人工接力不覆盖，END 按规则停住
-    if (tree->getEntry<int>("control_state") != 3) return false;
-    if (tree->getEntry<bool>("go_manual")) return false;
-    if (tree->getEntry<string>("gc_game_state") != "PLAY") return false;
 
     static bool backing = false;
     static double closeMs = 0.0; // 过近累计（衰减式）：允许贴身时距离在门限上下抖动
     static rclcpp::Time backoffStart = get_clock()->now();
     static rclcpp::Time lastTick = get_clock()->now();
     const auto now = get_clock()->now();
+
+    // 模型请求发出后及中断回切尚未确认时，贴身脱离不能向速度出口发送指令。
+    // 清除旧退让状态，避免踢球结束后沿用踢球前的累计时间或未完成退让。
+    const auto kick = client->kickSnapshot();
+    if (kick.active || kick.return_pending) {
+        backing = false;
+        closeMs = 0.0;
+        lastTick = now;
+        return false;
+    }
+
+    // 只接管自动策略与正式比赛：人工接力不覆盖，END 按规则停住
+    if (tree->getEntry<int>("control_state") != 3) return false;
+    if (tree->getEntry<bool>("go_manual")) return false;
+    if (tree->getEntry<string>("gc_game_state") != "PLAY") return false;
+    if (!tree->getEntry<bool>("odom_calibrated")) return false;
+
     double dtMs = (now - lastTick).seconds() * 1000.0;
     lastTick = now;
     if (dtMs <= 0.0 || dtMs > 2000.0) dtMs = 0.0; // 首拍/时间跳变不参与累计
@@ -2951,10 +3195,11 @@ bool Brain::applySeparationBackoff() {
     const int selfIdx = selfId - 1;
     double sepDist = 1e9;
     int nearIdx = -1;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue;
         auto &tm = data->tmStatus[i];
-        if (!tm.isAlive || msecsSince(tm.timeLastCom) > 1000) continue;
+        if (!tm.isAlive || !motion_safety::recent(msecsSince(tm.timeLastCom),
+            get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0))) continue;
         if (!std::isfinite(tm.robotPoseToField.x) || !std::isfinite(tm.robotPoseToField.y)) continue;
         const double d = norm(robotPose.x - tm.robotPoseToField.x, robotPose.y - tm.robotPoseToField.y);
         if (d < sepDist) { sepDist = d; nearIdx = i; }
@@ -2969,7 +3214,7 @@ bool Brain::applySeparationBackoff() {
         if (closeMs < HOLD_MS) return false;
         // 小 id（通常是门将）不退，只等对方退；同一时刻只有一台在退
         if (selfId < nearIdx + 1) return false;
-        // 起脚优先，只有真重叠才打断
+        // 普通行走踢保留原退让规则；视觉踢已在入口拦截。
         const string dec = tree->getEntry<string>("decision");
         const bool kicking = (dec == "kick" || dec == "auto_visual_kick" || dec == "cross");
         if (kicking && sepDist > OVERLAP_DIST) return false;
@@ -2999,9 +3244,7 @@ bool Brain::applySeparationBackoff() {
         }
     }
 
-    Pose2D dirF;
-    dirF.x = dirX; dirF.y = dirY; dirF.theta = 0;
-    const auto dirR = data->field2robot(dirF);
+    const auto dirR = motion_safety::fieldVectorToBody({dirX, dirY}, robotPose.theta);
     const double rn = norm(dirR.x, dirR.y);
     if (rn < 1e-6) return false;
     const double vx = SPEED * dirR.x / rn;
@@ -3020,37 +3263,170 @@ bool Brain::applySeparationBackoff() {
     return true;
 }
 
+bool Brain::teammateKickLane(kick_lane::Lane &lane, int &owner) {
+    const double now=get_clock()->now().seconds();
+    const auto reset=[&](){kickLaneOwner_=-1;kickLaneSeen_=-1;kickLaneYield_.reset();};
+    if (!get_parameter_or("strategy.kick_lane_enabled",true) ||
+        tree->getEntry<int>("control_state")!=3 || tree->getEntry<bool>("go_manual") ||
+        tree->getEntry<string>("gc_game_state")!="PLAY" ||
+        tree->getEntry<bool>("wait_for_opponent_kickoff") || tree->getEntry<bool>("ball_out") ||
+        tree->getEntry<string>("player_role")!="striker" ||
+        !tree->getEntry<bool>("odom_calibrated") || tree->getEntry<bool>("gc_is_under_penalty") || data->tmImInVisualKick) {reset();return false;}
+    const int self=config->get_player_id()-1;
+    const double maxAge=get_parameter_or("motion_safety.teammate_max_age_ms",300.0);
+    const double range=get_parameter_or("strategy.kick_lane_prepare_range",1.4);
+    int chosen=-1;
+    const auto fd=config->fieldDimensions;
+    for(int i=0;i<HL_MAX_NUM_PLAYERS;++i){
+        if(i==self)continue;
+        const auto &tm=data->tmStatus[i];
+        const bool keeper=tm.role=="goal_keeper" &&
+            tm.ballPosToField.x < -fd.length/2.+fd.penaltyAreaLength+1.;
+        if(!tm.isAlive || !motion_safety::recent(msecsSince(tm.timeLastCom),maxAge) ||
+           !tm.ballDetected || !tm.ballLocationKnown || !std::isfinite(tm.ballRange) ||
+           tm.ballRange<0 || tm.ballRange>range || (!keeper && !tm.isLead) ||
+           !std::isfinite(tm.ballPosToField.x) || !std::isfinite(tm.ballPosToField.y) ||
+           !std::isfinite(tm.robotPoseToField.x) || !std::isfinite(tm.robotPoseToField.y) ||
+           !std::isfinite(tm.kickDir) || !std::isfinite(tm.cost) ||
+           std::abs(tm.ballPosToField.x)>fd.length/2. || std::abs(tm.ballPosToField.y)>fd.width/2.)continue;
+        // 场地定位/球位严重冲突时不根据错误的远端通道驱动本机。
+        if(data->ballDetected && norm(data->ball.posToField.x-tm.ballPosToField.x,
+              data->ball.posToField.y-tm.ballPosToField.y)>1.0)continue;
+        if(data->tmImLead && !keeper && !kick_lane::peerPriority(data->tmMyCost,self+1,tm.cost,i+1))continue;
+        if(keeper && data->tmImLead && data->ballDetected &&
+           motion_safety::recent(msecsSince(data->ball.timePoint),kBallFreshMs) &&
+           ball_ownership::strikerPriority(data->ball.range,tm.ballRange))continue;
+        if(chosen<0 || i==kickLaneOwner_ || (chosen!=kickLaneOwner_ &&
+            kick_lane::peerPriority(data->tmStatus[chosen].cost,chosen+1,tm.cost,i+1)))chosen=i;
+    }
+    if(chosen>=0){
+        const auto &tm=data->tmStatus[chosen];
+        kickLaneCache_={{tm.ballPosToField.x,tm.ballPosToField.y},tm.kickDir,
+            get_parameter_or("strategy.kick_lane_length",3.5),
+            get_parameter_or("strategy.kick_lane_half_width",.30),.25};
+        kickLaneSeen_=now;kickLaneOwner_=chosen;
+    } else {
+        // 短暂丢球最多保持 0.8 秒；通信失效/处罚立即撤销，不能用旧位置持续移动。
+        if(kickLaneOwner_<0 || !kick_lane::hold(now,kickLaneSeen_,.8) ||
+           !data->tmStatus[kickLaneOwner_].isAlive ||
+           !motion_safety::recent(msecsSince(data->tmStatus[kickLaneOwner_].timeLastCom),maxAge)){
+            reset();return false;
+        }
+    }
+    lane=kickLaneCache_;owner=kickLaneOwner_;return true;
+}
+
+bool Brain::calcKickLaneYieldVelocity(const Point &target,double &vx,double &vy,double &vtheta){
+    kick_lane::Lane lane;int owner;
+    if(!teammateKickLane(lane,owner))return false;
+    const auto rp=data->robotPoseToField;
+    const kick_lane::Point self{rp.x,rp.y};
+    const auto shooter=data->tmStatus[owner].robotPoseToField;
+    const bool nearShooter=kick_lane::nearShooter(self,{shooter.x,shooter.y},lane.heading);
+    if(!nearShooter && !kickLaneYield_.needed(owner,lane,self,{target.x,target.y}))return false;
+    const auto fd=config->fieldDimensions;
+    std::vector<kick_lane::Point> peers;
+    for(int i=0;i<HL_MAX_NUM_PLAYERS;++i){
+        if(i==config->get_player_id()-1)continue;
+        const auto &tm=data->tmStatus[i];
+        if(tm.isAlive && motion_safety::recent(msecsSince(tm.timeLastCom),
+              get_parameter_or("motion_safety.teammate_max_age_ms",300.0)))
+            peers.push_back({tm.robotPoseToField.x,tm.robotPoseToField.y});
+    }
+    auto safe=[&](kick_lane::Point p){
+        if(!kick_lane::exitSafe(self,p,fd.length,fd.width,peers))return false;
+        const double distance=norm(p.x-self.x,p.y-self.y);
+        const double heading=toPInPI(atan2(p.y-self.y,p.x-self.x)-rp.theta);
+        return distance<=.08 || distToObstacle(heading)>.40;
+    };
+    const auto exitClear=[&](kick_lane::Point p){
+        return !kick_lane::nearShooter(p,{shooter.x,shooter.y},lane.heading) && safe(p);
+    };
+    const auto candidate=[&](int side,kick_lane::Point& goal){
+        return kick_lane::exitCandidate(lane,self,side,exitClear,goal);
+    };
+    const bool entering=kickLaneYield_.owner!=owner;
+    kickLaneYield_.choose(owner,lane.local(self).y,get_clock()->now().seconds(),
+        [&](int side){kick_lane::Point goal;return candidate(side,goal);});
+    kick_lane::Point goal;
+    const bool blocked=!candidate(kickLaneYield_.side,goal);
+    const double dx=goal.x-rp.x,dy=goal.y-rp.y,d=norm(dx,dy);
+    vx=vy=vtheta=0;
+    if(!blocked && d>.08){
+        const double heading=toPInPI(atan2(dy,dx)-rp.theta);
+        double speed=std::min(get_parameter_or("strategy.kick_lane_yield_speed",.45),brakeSpeed(d-.08));
+        speed=std::min(speed,speedEnvelopeCap(heading,"kick_lane"));
+        // 让路也不能撞向深度障碍；此处不使用速度包络的非零最低速度。
+        speed=std::min(speed,brakeSpeed(std::max(0.,distToObstacle(heading)-.4)));
+        vx=speed*cos(heading);vy=speed*sin(heading);
+    }
+    const double now=get_clock()->now().seconds();
+    if(entering || now-kickLaneLog_>1.0){
+        kickLaneLog_=now;
+        RCLCPP_INFO(get_logger(),"[kick_lane/yield] owner=P%d side=%d along=%.2f lateral=%.2f target=(%.2f,%.2f) blocked=%d hold=%d vx=%.2f vy=%.2f",
+            owner+1,kickLaneYield_.side,lane.local(self).x,lane.local(self).y,goal.x,goal.y,blocked,d<=.08,vx,vy);
+    }
+    return true;
+}
+
 bool Brain::isTeammateBlockingKick(double clearDist, double coneRad, int *outIdx, double *outDist) {
+    if (!tree->getEntry<bool>("odom_calibrated")) return false;
     // 起脚前队友门：队友站在「我→ kickDir」的扇形内时，踢出去的球会从它身上过
     // （实测 39 在 45 距 0.41 m 时照常起脚）。这里只做判定，降级/侧移由调用方决定。
     const int selfIdx = config->get_player_id() - 1;
     const auto rp = data->robotPoseToField;
+    const bool laneEnabled=get_parameter_or("strategy.kick_lane_enabled",true) &&
+        data->ballDetected && std::isfinite(data->ball.posToField.x) && std::isfinite(data->ball.posToField.y);
+    const kick_lane::Lane lane{{data->ball.posToField.x,data->ball.posToField.y},data->kickDir,
+        get_parameter_or("strategy.kick_lane_length",3.5),get_parameter_or("strategy.kick_lane_half_width",.30),.25};
     double nearest = 1e9;      // 最近队友（日志用）
     double blockDist = 1e9;    // 最近“确实挡在出球方向扇形内”的队友
     int blockIdx = -1;
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue;
         auto &tm = data->tmStatus[i];
-        if (!tm.isAlive) continue;
-        // 门将不算“挡路”：GK 通常就站在我踢向自家门的线后方，算上它会让门线解围永远不成立
-        // （GK 区清球分支要求 ball.range<1.0，本来就不应该被它拦住）。
-        if (tm.role == "goal_keeper") continue;
-        // 消息过期视为失联：不因为对面广播停了就把自己钉在原地不起脚
-        if (msecsSince(tm.timeLastCom) > 1000) continue;
+        // 身体碰撞不区分门将/前锋，落在踢球通道内的新鲜队友都参与保护。
+        if (!tm.isAlive || !motion_safety::recent(msecsSince(tm.timeLastCom),
+            get_parameter_or<double>("motion_safety.teammate_max_age_ms", 300.0)) ||
+            !std::isfinite(tm.robotPoseToField.x) || !std::isfinite(tm.robotPoseToField.y)) continue;
         const double dx = tm.robotPoseToField.x - rp.x;
         const double dy = tm.robotPoseToField.y - rp.y;
         const double d = norm(dx, dy);
         if (d < nearest) nearest = d;
         // 只统计真正落在出球扇形内的：最近队友在旁边（不在出球线上）时不能把它当成挡路
         const double angle = fabs(toPInPI(atan2(dy, dx) - data->kickDir));
-        if (angle < coneRad && d < blockDist) {
+        const bool nearBlock=angle<coneRad && d<clearDist;
+        const bool laneBlock=laneEnabled && lane.contains({tm.robotPoseToField.x,tm.robotPoseToField.y});
+        if ((nearBlock || laneBlock) && d < blockDist) {
             blockDist = d;
             blockIdx = i;
         }
     }
     if (outIdx) *outIdx = blockIdx;
     if (outDist) *outDist = blockIdx >= 0 ? blockDist : nearest;
-    return blockIdx >= 0 && blockDist < clearDist;
+    const double now=get_clock()->now().seconds();
+    if(blockIdx>=0){
+        if(blockIdx!=kickLaneBlocker_ || now-kickLaneGateLog_>1.){
+            kickLaneGateLog_=now;
+            const auto &tm=data->tmStatus[blockIdx];
+            const auto q=lane.local({tm.robotPoseToField.x,tm.robotPoseToField.y});
+            RCLCPP_INFO(get_logger(),"[kick_lane/block] peer=P%d distance=%.2f along=%.2f lateral=%.2f age_ms=%.0f length=%.2f half_width=%.2f",
+                blockIdx+1,blockDist,q.x,q.y,msecsSince(tm.timeLastCom),lane.length,lane.half_width);
+        }
+        kickLaneBlockedAt_=now;kickLaneBlocker_=blockIdx;kickLaneBlockerDist_=blockDist;
+        return true;
+    }
+    // 连续清空 250ms 再交棒，避免边缘抖动导致一帧放行；不在已交棒后取消模型。
+    if(laneEnabled && kick_lane::hold(now,kickLaneBlockedAt_,.25)){
+        if(outIdx)*outIdx=kickLaneBlocker_;
+        if(outDist)*outDist=kickLaneBlockerDist_;
+        return true;
+    }
+    if(kickLaneBlocker_>=0){
+        RCLCPP_INFO(get_logger(),"[kick_lane/clear] previous_peer=P%d",kickLaneBlocker_+1);
+        kickLaneBlocker_=-1;
+    }
+    return false;
 }
 
 
@@ -3208,7 +3584,7 @@ string Brain::getComLogString() {
     int aliveCnt = 0;
     int selfIdx = config->get_player_id() - 1;
     vector<int> onFieldIdxs = {};
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (i == selfIdx) continue;
 
         if (data->penalty[i] == PENALTY_NONE) {
@@ -3287,11 +3663,16 @@ void Brain::agentCommandCallback(const std_msgs::msg::String::SharedPtr msg) {
     } else if (msg->data == "ready") {
         control_state = 3;
         game_state = "READY";
+        // 手动测试模式与 set/play 保持一致，默认按本方开球设置站位。
+        tree->setEntry<bool>("gc_is_kickoff_side", true);
+        tree->setEntry<bool>("gc_is_sub_state_kickoff_side", true);
     } else if (msg->data == "set") {
         control_state = 3;
         game_state = "SET";
 
-        // Agent mode starts on our kickoff side without a referee.
+        // Same as play: no real referee here, treat us as the kickoff side so
+        // updateKickoffMemory() does not set wait_for_opponent_kickoff and the
+        // following PLAY keeps the normal-play branch.
         tree->setEntry<bool>("gc_is_kickoff_side", true);
         tree->setEntry<bool>("gc_is_sub_state_kickoff_side", true);
     } else if (msg->data == "play") {
@@ -3322,7 +3703,7 @@ void Brain::publishVisualizationMarkers()
     visualization_msgs::msg::MarkerArray marker_array;
 
     // 1. Publish field map (fixed)
-    auto &fd = config->fieldDimensions;
+    auto fd = config->fieldDimensions.lineCenters();
     
     // Center line
     marker_array.markers.push_back(
@@ -3486,7 +3867,8 @@ void Brain::publishFieldDimensions()
         fd.penaltyAreaLength,
         fd.penaltyAreaWidth,
         fd.goalAreaLength,
-        fd.goalAreaWidth
+        fd.goalAreaWidth,
+        fd.lineWidth, fd.goalDepth, fd.goalHeight, fd.cornerArcRadius, fd.pointDiameter, fd.runoff
     };
     
     pubFieldDimensions->publish(msg);
@@ -3526,7 +3908,7 @@ void Brain::publishTeammatesPoses()
     auto msg = std_msgs::msg::Float64MultiArray();
     
     // Data format: every 3 numbers represent a group (x, y, theta)
-    for (int i = 0; i < MAX_NUM_PLAYERS; i++) {
+    for (int i = 0; i < HL_MAX_NUM_PLAYERS; i++) {
         if (data->tmStatus[i].isAlive && i != (config->get_player_id() - 1)) {
             msg.data.push_back(data->tmStatus[i].robotPoseToField.x);
             msg.data.push_back(data->tmStatus[i].robotPoseToField.y);
@@ -3559,6 +3941,8 @@ void Brain::publishBrainStrategy()
     body += ",\"sub\":" + jstr(tree->getEntry<string>("gc_game_sub_state"));
     body += ",\"subst\":" + jstr(tree->getEntry<string>("gc_game_sub_state_type"));
     body += ",\"dec\":" + jstr(tree->getEntry<string>("decision"));
+    // 定位标志仅用于状态展示，不改变定位和行为树决策。
+    body += ",\"calib\":" + jbool(tree->getEntry<bool>("odom_calibrated"));
     body += ",\"pen\":" + jbool(tree->getEntry<bool>("gc_is_under_penalty"));
     body += ",\"wfk\":" + jbool(tree->getEntry<bool>("wait_for_opponent_kickoff"));
     body += ",\"out\":" + jbool(tree->getEntry<bool>("ball_out"));

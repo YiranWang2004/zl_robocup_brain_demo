@@ -1,10 +1,10 @@
-#include "robot_vision/model/onnx/detection_impl.h"
+#include "soccer_vision/model/onnx/detection_impl.h"
 
 #include <regex>
 #include <stdexcept>
 #include <chrono>
 
-namespace robot_vision {
+namespace soccer_vision {
 
 cv::Mat PreProcess(const cv::Mat &src_img, cv::Size &dst_img_size) {
     cv::Mat dst_img;
@@ -180,7 +180,7 @@ void YoloV8DetectorONNX::Init(std::string model_path) {
 }
 
 template <typename T>
-std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const cv::Mat &img) {
+std::vector<soccer_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const cv::Mat &img) {
     int img_width = img.cols;
     int img_height = img.rows;
     Ort::Value input_tensor = PrepareInputTensor<T>(img, model_input_size_, data_buffer_);
@@ -196,10 +196,16 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const 
     Ort::TypeInfo type_info = output_tensor.front().GetTypeInfo();
     auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
     std::vector<int64_t> output_node_dims = tensor_info.GetShape();
+    if (output_node_dims.size() != 3 || output_node_dims[0] != 1 ||
+        output_node_dims[1] <= 4 || output_node_dims[2] <= 0 ||
+        output_node_dims[1] - 4 > static_cast<int64_t>(kClassLabels.size())) {
+        throw std::runtime_error("Expected a detection output tensor with shape [1, 4 + classes, boxes]");
+    }
     auto output = output_tensor.front().GetTensorMutableData<typename std::remove_pointer<T>::type>();
 
     int signal_res_num = output_node_dims[1];
     int stride_num = output_node_dims[2];
+    const int class_count = signal_res_num - 4;
     std::vector<int> class_ids;
     std::vector<float> confidences;
     std::vector<cv::Rect> boxes;
@@ -224,8 +230,7 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const 
 
     for (int i = 0; i < stride_num; ++i) {
         float *classesScores = data + 4;
-        // TODO: use normal member instead of static number
-        cv::Mat scores(1, YoloV8Detector::kClassLabels.size(), CV_32FC1, classesScores);
+        cv::Mat scores(1, class_count, CV_32FC1, classesScores);
         cv::Point class_id;
         double max_class_score;
         cv::minMaxLoc(scores, 0, &max_class_score, 0, &class_id);
@@ -258,10 +263,10 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const 
     }
     std::vector<int> nms_results;
     cv::dnn::NMSBoxes(boxes, confidences, confidence_, nms_threshold_, nms_results);
-    std::vector<robot_vision::DetectionRes> ret;
+    std::vector<soccer_vision::DetectionRes> ret;
     for (int i = 0; i < nms_results.size(); ++i) {
         int idx = nms_results[i];
-        robot_vision::DetectionRes result;
+        soccer_vision::DetectionRes result;
         result.bbox = boxes[idx];
         result.class_id = class_ids[idx];
         result.confidence = confidences[idx];
@@ -274,7 +279,7 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::InferenceImpl(const 
     return ret;
 }
 
-std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::Inference(const cv::Mat &img) {
+std::vector<soccer_vision::DetectionRes> YoloV8DetectorONNX::Inference(const cv::Mat &img) {
     if (element_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
         return InferenceImpl<float>(img);
     } else {
@@ -282,4 +287,4 @@ std::vector<robot_vision::DetectionRes> YoloV8DetectorONNX::Inference(const cv::
     }
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

@@ -1,12 +1,12 @@
-#include "robot_vision/model/segmentor.h"
+#include "soccer_vision/model//segmentor.h"
 
 #ifdef NO_CUDA
-#include "robot_vision/model/onnx/segmentation_impl.h"
+#include "soccer_vision/model/onnx/segmentation_impl.h"
 #else
-#include "robot_vision/model/trt/impl.h"
+#include "soccer_vision/model//trt/impl.h"
 #endif
 
-namespace robot_vision {
+namespace soccer_vision {
 
 const std::vector<std::string> YoloV8Segmentor::kClassLabels = {"CircleLine", "Line"};
 
@@ -64,4 +64,4 @@ cv::Mat YoloV8Segmentor::DrawSegmentation(const cv::Mat &img, const std::vector<
     return img_out;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

@@ -3,11 +3,23 @@ brain_node:
     game:
       team_id: 29 # must be consistent with GameControl
       player_id: 1 # 1 | 2 | 3 | 4 | 5
-      field_type: "adult_size" # adult_size | kid_size | robo_league
+      field_type: "rcap_large" # 2026RCAP Large；也可选 adult_size | kid_size | robo_league
       player_role: "striker" # striker | goal_keeper
       treat_person_as_robot: false
       number_of_players: 3
       
+    # 所有行走指令的基础近距制动；与主动绕行开关独立。依赖有效感知，不保证盲区无碰撞。
+    motion_safety:
+      enabled: true
+      depth_guard_enabled: true
+      robot_guard_enabled: true
+      robot_confidence_threshold: 50.0
+      teammate_min_separation: 0.85
+      teammate_max_age_ms: 300.0
+      obstacle_clearance: 0.55
+      deceleration: 2.5
+      reaction_s: 0.25
+
     robot:
       robot_name: "" # When multiple robots exist, specify e.g. "robot0", "robot1"; leave empty for single robot
       robot_height: 0.8 # 1.12 for T1
@@ -136,14 +148,15 @@ brain_node:
       # 门心与门外法线在场系是常量，有机器人位姿即可算基座系门位姿；默认输出域100 的
       # /soccer/goal_*_robot，由板侧 domain_bridge remap；六机自包含形态改指 target_*。
       kick_targets_enable: true # 运行期可 ros2 param set /brain_node zl_io.kick_targets_enable false
-      # goal_line_x: 7.0 # 不覆盖时使用场地长度的一半。
+      goal_line_x: 0.0 # 0 = 自动跟随场地半长（rcap_large 为 11 m）；正值显式覆盖
       goal_line_y: 0.0
       kick_targets_attack_sign: 1.0 # +1=进攻 +x 门；-1=镜像场地
       goal_z: -0.68 # 门心相对基座高度差（消费端只取 xy）
       kick_targets_publish_hz: 50.0
       kick_targets_pose_timeout_sec: 0.3 # 位姿过期即停发（零阶保持上一帧）
       kick_targets_nav_timeout_sec: 0.3
-      # 越界门限默认由场地尺寸派生，可在 config_local.yaml 覆盖。
+      kick_targets_field_bound_x: 0.0 # 0=按当前场地半长+0.5m自动计算
+      kick_targets_field_bound_y: 0.0 # 0=按当前场地半宽+0.5m自动计算
       kick_targets_stable_required_sec: 1.0 # 连续有效多久才发
       kick_targets_jump_reset_m: 1.0 # 重定位跳变阈值
       kick_targets_jump_reset_rad: 0.5
@@ -159,6 +172,38 @@ brain_node:
       ball_out_topic: "/soccer/ball_robot"
 
     strategy:
+      assist_fast_return: false # 沿用配置/标准档保持原接应；显式 high 档由 launch 启用
+      assist_fast_vx_limit: 2.2 # 仅高速 Assist 生效，仍受全局限速与制动约束
+      # 队友出球通道：独立于深度追球绕行开关；接应者主动让路。
+      kick_lane_enabled: true
+      kick_lane_length: 3.5 # 从球向出球方向延伸的近端通道，米
+      kick_lane_half_width: 0.30 # 出球通道半宽，米（总宽0.60m）
+      kick_lane_prepare_range: 1.4 # 主攻接近球至此距离开始让位，米
+      kick_lane_yield_speed: 0.45 # 侧移合速度上限，米/秒
+      visual_kick_full_field: true # 全场向对方球门机会踢，守门员近距离球权优先
+      kick_activation_timeout_s: 4.0 # 等待推理确认；不是最短强制踢球时长
+      visual_kick_handoff_max: 0.55 # 米：先由Brain靠近，模型负责最后微调
+      visual_kick_handoff_ball_yaw: 0.80 # 约46度，不接手身体侧后方的球
+      visual_kick_handoff_body_yaw: 0.90 # 约52度，相对实际对方门方向
+      # 回位、定向找球和可信射门预测；不会放宽里程计/定位就绪门。
+      ready_robot_clearance_m: 0.85
+      ready_settle_s: 0.4
+      ready_turn_limit: 0.9
+      search_turn_speed: 0.7
+      search_walk_speed: 0.45
+      gk_intercept_gain: 1.8
+      # 守门清球：远端快速接近，近端朝对方门调整，再复用t4视觉踢球。
+      # 仍受全局“视觉踢”开关控制，关闭时守门拦截，不回退为无方向推进。
+      # 前锋和门将共用接管范围；同队保持一致。
+      gk_claim_inner_range: 3.0
+      gk_claim_outer_range: 2.6
+      gk_visual_clearance: true
+      gk_clear_chase_speed: 1.6
+      gk_clear_near_range: 1.0
+      gk_clear_handoff_max: 0.50
+      gk_clear_direction_tolerance: 0.40
+      gk_clear_body_tolerance: 0.60
+      ball_filter_alpha: 0.65
       ball_confidence_threshold: 50.0
       # 球位记忆时长（s）：超过即 ball_location_known=false，决策转入找球。该值同时门控
       # CamTrackBall 的“丢球后继续朝最后方向转头”宽限期，过小会让宽限期失效；主要危害
@@ -205,13 +250,15 @@ brain_node:
       # 门将 y 轴加速度上限：全局 accel_limit_vy=1.2 从 0 到 0.6 需 0.5 s，
       # 在 1 s 级扑救窗口里占一半时间；2.5 与本体自身平滑值对齐。<=0 回退全局值。
       gk_accel_vy: 3.5
-      # 近球限速（2026-11-17 重新启用）：追球末段的硬上限，不依赖刹车模型的精度。
-      # 依据 50 号机本轮取证：2.1 m/s 接近时，末段 1.6 m 只需 0.76 s，而该窗口正好被
-      # “odom 位姿冻结 0.9 s + 球位转 LOCAL-MEM 记忆值” 覆盖 → 制动律拿到的距离始终是旧的，
-      # 结果直接撞球（场系球距 0.14 m）。这里把 2.2 m 内的追球速度硬压到 1.0 m/s。
-      # 注：仅在 Chase 生效（StrikerDecide 在 1.10 m 交棒给 Adjust），所以实际作用带是 1.1~2.2 m。
+      # 近球限速（2026-11-17 启用，11-18 收紧到 0.6）：追球末段的硬上限，不依赖刹车模型精度。
+      # 依据 50 号机 11-18 场次：指令确实已降到 1.0（跨入 2.2 m 后恒为 1.00），但实测减速中位只有
+      # 2.30 m/s²（odom 尺度）→ 1.0 m/s 停住需 0.42~0.68 m（含 0.2 s 滞后），而越过瞬间球距只剩
+      # 0.22~0.27 m，物理上必然接触/冲过（球距<0.5 m 的样本里 19% 已越过球心面）。
+      # 取 0.6：停住只需 ≈0.23 m，与末段可用距离匹配。
+      # 注：本项只在 Chase 生效（StrikerDecide 在 1.10 m 交棒给 Adjust），1.10 m 以内的收口靠
+      #     subtree_striker_play.xml 的 Adjust vx_limit（已同步降到 0.6）。
       limit_near_ball_speed: true
-      near_ball_speed_limit: 1.0
+      near_ball_speed_limit: 0.6
       near_ball_range: 2.2
       abort_kick_when_ball_moved: true
       ball_out_threshold: 2.0
@@ -224,7 +271,7 @@ brain_node:
       # step=16 时只剩 1/4，容易低于 occupancy_threshold 而被整格滤掉
       # （实测 n=4 但 fwd=1e9 的成因之一）。4800 点/帧 @30Hz 开销仍可忽略。
       depth_sample_step: 8
-      obstacle_min_height: 0.45
+      obstacle_min_height: 0.53
       # 基座原点 -> 地面（odom 原点）的 +z 偏置，必须与 zl 侧 head_pose 的 base_height 一致。
       # 深度点云转到 base 系、以及 obstacle_min_height 的基准都依赖它。
       base_height_m: 0.83
@@ -241,7 +288,7 @@ brain_node:
       # 绝对点数阈值：单帧落入一格(0.2m)的采样点数（640x480/step16 时 2m 处约 9~10 点、
       # 3m 处约 4 点）。噪声大上调到 8，但不要超过 10，否则 3m 处全部漏检。
       # 注意它与球的 0-100 检测置信度不是同一量纲（球入库时会被抬到阈值之上）。
-      occupancy_threshold: 5.0
+      occupancy_threshold: 15.0
       # 射线走廊半宽：两机半径和约 0.4 m + 余量。2026-11-17 提速 2×：0.45 → 0.55
       # （高速超调使实际轨迹外扩，侧向擦身需要更宽的判据）。
       collision_threshold: 0.55
@@ -321,9 +368,12 @@ brain_node:
       trace_interval_sec: 0.1
 
     enable_com: true
-    team_communication:
-      # 局域网 UDP 广播，所有队员监听 10000 + game.team_id。
-      broadcast_ip: "255.255.255.255"
+
+      # 队内通信画像（原先只在 config_local.yaml，某台机漏同步会静默回落 false，多机通信
+      # 退化成单实例且无报错）。true = 队友表按 playerId 建键、每人独立单播端口
+      # （30000+teamId+playerId）；单机同跑多台 brain 必须，真机分机部署同样兼容。
+    comm:
+      multi_instance: true
 
     recovery:
       retry_max_count: 2
@@ -358,5 +408,4 @@ brain_node:
         # depth_image_topic: "/camera/robot0_rgbd_camera/depth/image_raw" # simulated
         # depth_camera_info_topic: "/camera/robot0_rgbd_camera/depth/camera_info" # simulated
     
-    game_control_port: 3838
     game_control_ip: "127.0.0.1"

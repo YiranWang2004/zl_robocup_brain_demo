@@ -1,8 +1,8 @@
-#include "robot_vision/model/trt/impl.h"
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/preprocess.h"
-#include "robot_vision/model/trt/postprocess.h"
-#include "robot_vision/model/trt/utils.h" //
+#include "soccer_vision/model//trt/impl.h"
+#include "soccer_vision/model//trt/cuda_utils.h"
+#include "soccer_vision/model//trt/preprocess.h"
+#include "soccer_vision/model//trt/postprocess.h"
+#include "soccer_vision/model//trt/utils.h" //
 
 #if (NV_TENSORRT_MAJOR == 8) && (NV_TENSORRT_MINOR == 6)
 

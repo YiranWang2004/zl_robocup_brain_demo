@@ -77,7 +77,16 @@ target_compile_features(brain_node PUBLIC c_std_99 cxx_std_17) # Require C99 and
 ament_target_dependencies(ball_fwd_node rclcpp robot_interfaces vision_interface)
 set_property(TARGET ball_fwd_node PROPERTY CXX_STANDARD 17)
 
+# 裁判UDP接收节点并入Brain包；报文解析逻辑保持原实现。
+add_executable(game_controller_node
+  src/tools/game_controller/main.cpp
+  src/tools/game_controller/game_controller_node.cpp)
+target_include_directories(game_controller_node PRIVATE src/tools/game_controller include)
+ament_target_dependencies(game_controller_node game_controller_interface rclcpp)
+set_property(TARGET game_controller_node PROPERTY CXX_STANDARD 17)
+
 install(TARGETS
+  game_controller_node
   brain_node
   ball_fwd_node
   DESTINATION lib/${PROJECT_NAME})
@@ -93,13 +102,20 @@ install(DIRECTORY behavior_trees
 
 if(BUILD_TESTING)
   # 定位候选和调度为纯算法测试，不需要启动机器人或 ROS 网络。
-  foreach(loc_test one_m_candidate_selection split_localization_schedule)
+  foreach(loc_test gc_protocol one_m_candidate_selection split_localization_schedule field_dimensions
+      ball_observation_filter kick_lifecycle motion_safety strategy_motion kickoff_wait own_kickoff match_motion_gate goalkeeper_clearance kick_lane assist_motion five_team ball_ownership search_observation manual_damp_guard)
     add_executable(test_${loc_test} test/test_${loc_test}.cpp)
     target_include_directories(test_${loc_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(test_${loc_test} PRIVATE cxx_std_17)
     target_compile_options(test_${loc_test} PRIVATE -UNDEBUG)
     add_test(NAME ${loc_test} COMMAND test_${loc_test})
   endforeach()
+  add_executable(test_ball_estimator test/test_ball_estimator.cpp)
+  target_include_directories(test_ball_estimator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(test_ball_estimator PRIVATE cxx_std_17)
+  target_compile_options(test_ball_estimator PRIVATE -UNDEBUG)
+  ament_target_dependencies(test_ball_estimator rclcpp)
+  add_test(NAME ball_estimator COMMAND test_ball_estimator)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

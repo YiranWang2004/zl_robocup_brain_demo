@@ -11,24 +11,20 @@
     <BehaviorTree ID="MainTree">
         <Sequence name="root">
             <RunOnce><Script code="control_state=3" /></RunOnce>
-            <Sequence _while="gc_play_stopped" name="GameController stop">
-                <SetVelocity />
-            </Sequence>
-            <ReactiveSequence _while="!gc_play_stopped &amp;&amp; (control_state==1 || assist_kick || go_manual || assist_chase)" name="controller direct control (cs==1)" >
+            <ReactiveSequence _while="control_state==1 || assist_kick || go_manual || assist_chase" name="controller direct control (cs==1)" >
                 <SimpleChase _while="assist_chase" vx_limit="2.2" vy_limit="0.2" stop_dist="0.0" stop_angle="0.3" />
                 <Sequence _while="assist_kick" name="assist kick">
-                    <CalcKickDir />
-                    <RLVisionKick />
+                    <Kick speed_limit="1.6" min_msec_kick="1000"/>
                </Sequence>
             </ReactiveSequence>
 
-            <ReactiveSequence _while="!gc_play_stopped &amp;&amp; control_state==2" name="if you need to pickup, go to the field entrance position, then press LT + A, recalibrate and locate, wait for a few seconds, then press LT + B to continue">
+            <ReactiveSequence _while="control_state==2" name="if you need to pickup, go to the field entrance position, then press LT + A, recalibrate and locate, wait for a few seconds, then press LT + B to continue">
                 <CamScanField  _while="!odom_calibrated"/>
                 <SubTree ID="CamFindAndTrackBall" _autoremap="true" _while="odom_calibrated" />
                 <SelfLocateEnterField />
             </ReactiveSequence>
 
-            <ReactiveSequence _while="!gc_play_stopped &amp;&amp; control_state==3 &amp;&amp; !go_manual" name="auto strategy (cs==3, LT+B)">
+            <ReactiveSequence _while="control_state==3 &amp;&amp; (!go_manual)" name="auto strategy (cs==3, LT+B)">
                 <SubTree ID="AutoGetUpAndLocate" _autoremap="true" />
                 <ReactiveSequence _while="gc_is_under_penalty" name="currently under penalty or substitute state">
                     <SetVelocity />
@@ -45,25 +41,25 @@
                         <SelfLocateEnterField />
                     </ReactiveSequence>
 
-                    <ReactiveSequence _while="own_restart_active &amp;&amp; gc_game_state=='PLAY'" name="own restart and handoff">
-                        <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
-                        <SubTree ID="Locate" _autoremap="true" />
-                        <PlayOwnRestart />
-                    </ReactiveSequence>
-
-                    <ReactiveSequence _while="gc_game_sub_state_type=='NONE' &amp;&amp; !penalty_kick_active &amp;&amp; !own_restart_active" name="normal play">
+                    <ReactiveSequence _while="gc_game_sub_state_type=='NONE'" name="normal play">
                         <ReactiveSequence _while="gc_game_state=='INITIAL'" name="stand at the field entrance position">
+                            <SetVelocity />
                             <CamScanField _while="!odom_calibrated"/>
                             <SubTree ID="CamFindAndTrackBall" _autoremap="true" _while="odom_calibrated" />
                             <SelfLocateEnterField />
                         </ReactiveSequence>
 
                         <ReactiveSequence _while="gc_game_state=='READY'" name="move to own starting position inside the field">
+                            <ReactiveSequence _while="!odom_calibrated" name="ready wait for entry localization">
+                                <SetVelocity />
+                                <CamScanField />
+                                <SelfLocateEnterField />
+                            </ReactiveSequence>
                             <!-- READY 要看清远端场地线才能定位：新头零位即下俯 36°，0.22 rad 是光轴
                                  接近最抬头（约 13° 下俯，硬件可达 11°~61°），不要填 0（会撞机械限位）。 -->
-                            <MoveHead pitch="0.22" yaw="0.0" />
-                            <GoToReadyPosition  vx_limit="1.4" />
-                            <SubTree ID="Locate" _autoremap="true" />
+                            <MoveHead pitch="0.22" yaw="0.0" _while="odom_calibrated" />
+                            <GoToReadyPosition vx_limit="1.5" dist_tolerance="0.20" theta_tolerance="0.15" _while="odom_calibrated" />
+                            <SubTree ID="Locate" _autoremap="true" _while="odom_calibrated" />
                         </ReactiveSequence>
 
                         <ReactiveSequence _while="gc_game_state=='SET'" name="stand ready and wait for the game to start">
@@ -83,18 +79,7 @@
 
                     </ReactiveSequence>
 
-                    <ReactiveSequence _while="penalty_kick_active" name="penalty kick">
-                        <ReactiveSequence _while="penalty_kick_defending">
-                            <SubTree ID="GoalKeeperFreekick" _autoremap="true" _while="player_role == 'goal_keeper'" />
-                            <SetVelocity _while="player_role != 'goal_keeper'" />
-                        </ReactiveSequence>
-                        <ReactiveSequence _while="!penalty_kick_defending">
-                            <SubTree ID="StrikerPlay" _autoremap="true" _while="player_role == 'striker'" />
-                            <SetVelocity _while="player_role != 'striker'" />
-                        </ReactiveSequence>
-                    </ReactiveSequence>
-
-                    <ReactiveSequence _while="gc_game_sub_state_type=='FREE_KICK' &amp;&amp; gc_game_state=='PLAY' &amp;&amp; !penalty_kick_active" name="free kick">
+                    <ReactiveSequence _while="gc_game_sub_state_type=='FREE_KICK' &amp;&amp; gc_game_state=='PLAY'" name="free kick">
                         <ReactiveSequence _while="gc_game_sub_state=='STOP'" name="free kick STOP">
                             <SubTree ID="CamFindAndTrackBall" _autoremap="true" />
                             <SubTree ID="Locate" _autoremap="true" _while="ball_location_known"/>

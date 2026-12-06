@@ -1,10 +1,10 @@
-#include "robot_vision/calibration/calibration.h"
+#include "soccer_vision/calibration/calibration.h"
 
 #include <ceres/ceres.h>
 
-#include "robot_vision/calibration/optimizor.hpp"
+#include "soccer_vision/calibration/optimizor.hpp"
 
-namespace robot_vision {
+namespace soccer_vision {
 
 double Compute2dError(
     const std::vector<std::vector<cv::Point3f>> &all_corners_3d,
@@ -233,8 +233,8 @@ void EyeInHandOffsetCalibration(double *euclidian_error,
         Eigen::Quaterniond q_head2base = Eigen::Map<Eigen::Quaterniond>(p_head2base.getQuaternionVec().data());
         Eigen::Vector3d t_head2base = Eigen::Map<Eigen::Vector3f>(p_head2base.getTranslationVec().data()).cast<double>();
 
-        ceres::CostFunction *cost_function = new ceres::AutoDiffCostFunction<robot_vision::ExtrinsicsOffsetOptimizer, 2, 4, 3>(
-            new robot_vision::ExtrinsicsOffsetOptimizer(gt_3d, computed_3d_ray,
+        ceres::CostFunction *cost_function = new ceres::AutoDiffCostFunction<soccer_vision::ExtrinsicsOffsetOptimizer, 2, 4, 3>(
+            new soccer_vision::ExtrinsicsOffsetOptimizer(gt_3d, computed_3d_ray,
                                                           q_head2base, t_head2base,
                                                           q_eye2head, t_eye2head));
         // problem.AddResidualBlock(cost_function, nullptr, q_head2head_prime.coeffs().data(), t_head2head_prime.data());
@@ -272,7 +272,7 @@ void EyeInHandOffsetCalibration(double *euclidian_error,
     Eigen::Quaternionf q_head2head_prime_opt = q_head2head_prime.cast<float>();
     Eigen::Vector3f t_head2head_prime_opt = t_head2head_prime.cast<float>();
 
-    robot_vision::Pose p_head2head_prime_opt(t_head2head_prime_opt(0), t_head2head_prime_opt(1), t_head2head_prime_opt(2),
+    soccer_vision::Pose p_head2head_prime_opt(t_head2head_prime_opt(0), t_head2head_prime_opt(1), t_head2head_prime_opt(2),
                                                q_head2head_prime_opt.x(), q_head2head_prime_opt.y(), q_head2head_prime_opt.z(), q_head2head_prime_opt.w());
 
     std::cout << "optimized p_head2head_prime\n"
@@ -282,4 +282,4 @@ void EyeInHandOffsetCalibration(double *euclidian_error,
     *p_head2head_prime = p_head2head_prime_opt;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision

@@ -63,6 +63,7 @@ find_package(PCL REQUIRED)
 
 include_directories(
     ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/thirdparty/include
     ${OpenCV_INCLUDE_DIRS}
     ${YAML_CPP_INCLUDE_DIR}
     ${PCL_INCLUDE_DIRS}

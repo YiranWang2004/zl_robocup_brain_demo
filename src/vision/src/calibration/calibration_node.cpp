@@ -15,7 +15,6 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <image_transport/image_transport.hpp>
-#include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 
 #include <eigen3/Eigen/Dense>
@@ -23,20 +22,20 @@
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 
-#include "robot_vision/base/intrin.h"
-#include "robot_vision/base/pose.h"
-#include "robot_vision/base/data_syncer.hpp"
-#include "robot_vision/base/data_logger.hpp"
-#include "robot_vision/base/misc_utils.hpp"
-#include "robot_vision/img_bridge.h"
-#include "robot_vision/calibration/optimizor.hpp"
-#include "robot_vision/calibration/calibration.h"
-#include "robot_vision/calibration/board_detector.h"
-#include "robot_vision/pose_estimator/pose_estimator.h"
-#include "robot_vision/pose_estimator/hungarian_matching.hpp"
-#include "robot_vision/model/detector.h"
+#include "soccer_vision/base/intrin.h"
+#include "soccer_vision/base/pose.h"
+#include "soccer_vision/base/data_syncer.hpp"
+#include "soccer_vision/base/data_logger.hpp"
+#include "soccer_vision/base/misc_utils.hpp"
+#include "soccer_vision/img_bridge.h"
+#include "soccer_vision/calibration/optimizor.hpp"
+#include "soccer_vision/calibration/calibration.h"
+#include "soccer_vision/calibration/board_detector.h"
+#include "soccer_vision/pose_estimator/pose_estimator.h"
+#include "soccer_vision/pose_estimator/hungarian_matching.hpp"
+#include "soccer_vision/model/detector.h"
 
-namespace robot_vision {
+namespace soccer_vision {
 
 // calibratiion node
 class CalibrationNode : public rclcpp::Node {
@@ -46,7 +45,6 @@ public:
 
     void Init(const std::string cfg_path, bool offline_mode = false, std::string calibration_mode = "handeye");
     void ColorCallback(const sensor_msgs::msg::Image::ConstSharedPtr &msg);
-    // /robot/head_to_base 自 2026-11-11 起为 geometry_msgs/PoseStamped。
     void PoseCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
     void CameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
     void RunOfflineCalibrationProcess();
@@ -368,18 +366,18 @@ void CalibrationNode::RunExtrinsicCalibrationProcess(const SyncedDataBlock &data
             }
             
             // New: ask to save to system directory
-            std::cout << "save calibration result to /opt/robot/vision.yaml? y/n" << std::endl;
+            std::cout << "save calibration result to /opt/robot_soccer/vision.yaml? y/n" << std::endl;
             char key_sys;
             std::cin >> key_sys;
             if (key_sys == 'y') {
                 try {
-                    std::filesystem::create_directories("/opt/robot");
+                    std::filesystem::create_directories("/opt/robot_soccer");
                 } catch (const std::exception &e) {
-                    std::cerr << "failed to ensure /opt/robot exists: " << e.what() << std::endl;
+                    std::cerr << "failed to ensure /opt/robot_soccer exists: " << e.what() << std::endl;
                 }
-                std::ofstream sys_cfg("/opt/robot/vision.yaml");
+                std::ofstream sys_cfg("/opt/robot_soccer/vision.yaml");
                 if (!sys_cfg) {
-                    std::cerr << "failed to open /opt/robot/vision.yaml for writing (permission required?)" << std::endl;
+                    std::cerr << "failed to open /opt/robot_soccer/vision.yaml for writing (permission required?)" << std::endl;
                     // fallback: write to /tmp and print next-step command
                     std::ostringstream oss;
                     oss << new_cfg_node;
@@ -395,7 +393,7 @@ void CalibrationNode::RunExtrinsicCalibrationProcess(const SyncedDataBlock &data
                     }
                 } else {
                     sys_cfg << new_cfg_node;
-                    std::cout << "saved to /opt/robot/vision.yaml" << std::endl;
+                    std::cout << "saved to /opt/robot_soccer/vision.yaml" << std::endl;
                 }
             }
         }
@@ -589,18 +587,18 @@ void CalibrationNode::RunExtrinsicOffsetCalibrationProcess(const SyncedDataBlock
 
         // New: ask to save to system directory (offset mode)
         if (!is_offline_) {
-            std::cout << "save calibration result to /opt/robot/vision.yaml? y/n" << std::endl;
+            std::cout << "save calibration result to /opt/robot_soccer/vision.yaml? y/n" << std::endl;
             char key_sys;
             std::cin >> key_sys;
             if (key_sys == 'y') {
                 try {
-                    std::filesystem::create_directories("/opt/robot");
+                    std::filesystem::create_directories("/opt/robot_soccer");
                 } catch (const std::exception &e) {
-                    std::cerr << "failed to ensure /opt/robot exists: " << e.what() << std::endl;
+                    std::cerr << "failed to ensure /opt/robot_soccer exists: " << e.what() << std::endl;
                 }
-                std::ofstream sys_cfg("/opt/robot/vision.yaml");
+                std::ofstream sys_cfg("/opt/robot_soccer/vision.yaml");
                 if (!sys_cfg) {
-                    std::cerr << "failed to open /opt/robot/vision.yaml for writing (permission required?)" << std::endl;
+                    std::cerr << "failed to open /opt/robot_soccer/vision.yaml for writing (permission required?)" << std::endl;
                     // fallback: write to /tmp and print next-step command
                     std::ostringstream oss;
                     oss << new_cfg_node;
@@ -616,7 +614,7 @@ void CalibrationNode::RunExtrinsicOffsetCalibrationProcess(const SyncedDataBlock
                     }
                 } else {
                     sys_cfg << new_cfg_node;
-                    std::cout << "saved to /opt/robot/vision.yaml" << std::endl;
+                    std::cout << "saved to /opt/robot_soccer/vision.yaml" << std::endl;
                 }
             }
         }
@@ -786,7 +784,7 @@ cv::Point3f CalculatePositionByIntersection(const Pose &p_eye2base, const cv::Po
     cv::Mat mat_position = mat_trans + scale * mat_rot_obj_ray;
     return cv::Point3f(mat_position.at<float>(0, 0), mat_position.at<float>(1, 0), mat_position.at<float>(2, 0));
 }
-} // namespace robot_vision
+} // namespace soccer_vision
 
 const std::string kArguments = "{help h usage ? |         | print this message}"
                                "{@mode          | handeye | calibration mode: handeye or offset}"
@@ -824,7 +822,7 @@ int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
 
     std::string node_name = "calibration_node";
-    auto node = std::make_shared<robot_vision::CalibrationNode>(node_name);
+    auto node = std::make_shared<soccer_vision::CalibrationNode>(node_name);
 
     std::cout << "offline mode: " << offline_mode << std::endl;
 

@@ -2,9 +2,9 @@
 #include <math.h>
 #include <iostream>
 #include <vector>
-#include "robot_vision/model/trt/cuda_utils.h"
-#include "robot_vision/model/trt/types.h"
-#include "robot_vision/model/trt/yololayer.h"
+#include "soccer_vision/model//trt/cuda_utils.h"
+#include "soccer_vision/model//trt/types.h"
+#include "soccer_vision/model//trt/yololayer.h"
 
 namespace Tn {
 template <typename T>

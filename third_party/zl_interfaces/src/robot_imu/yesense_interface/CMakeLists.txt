@@ -8,7 +8,6 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
-find_package(std_msgs REQUIRED)
 
 # uncomment the following section in order to fill in
 # further dependencies manually.
@@ -36,9 +35,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PosOnly.msg"    
   "msg/NavMin.msg"    
   "msg/NavMinUtc.msg"      
-  "msg/NavAll.msg"
-  "msg/NavAllStamped.msg"
-  DEPENDENCIES std_msgs
+  "msg/NavAll.msg"                  
 )
 
 #ament_export_dependencies(rosidl_default_runtime)

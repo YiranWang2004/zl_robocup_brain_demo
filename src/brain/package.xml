@@ -3,7 +3,7 @@
 <package format="3">
   <name>brain</name>
   <version>0.0.0</version>
-  <description>RoboCup humanoid soccer decision-making node: behavior trees, localization, strategy and robot I/O.</description>
+  <description>TODO: Package description</description>
   <maintainer email="dev@robotcup.local">Soccer Team</maintainer>
   <license>Apache-2.0</license>
 
@@ -31,6 +31,7 @@
 
   <buildtool_depend>rosidl_default_generators</buildtool_depend>
   <exec_depend>rosidl_default_runtime</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>
 
   <export>

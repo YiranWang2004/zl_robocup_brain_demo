@@ -1,7 +1,3 @@
-# 视觉基线配置：所有机器共用。
-# 逐机差异（相机话题、内外参、手眼标定、模型）请写入 vision_local.yaml
-# （模板见 vision_local.yaml.example；该文件不随仓库提交），或由 launch 参数覆盖。
-# 加载顺序：vision.yaml -> vision_local.yaml -> ~/agents/soccer/vision.yaml。
 camera:
   # color_topic: "/camera/robot0_rgbd_camera/rgb/image_compressed" # sim
   # depth_topic: "/camera/robot0_rgbd_camera/depth/image_raw" # sim
@@ -26,8 +22,6 @@ camera:
   # The base origin is this many metres above the foot origin; add this
   # height along the base/foot Z axis to recover camera -> foot for projection.
   base_height_above_foot: 0.83
-  # 以下 intrin/extrin 是一台实机的示例标定值，仅用于跑通链路。
-  # 换相机、换镜头或换安装后必须重新标定，并通过 vision_local.yaml 覆盖。
   intrin:
     fx: 387.99981689453125
     fy: 387.4111328125
@@ -66,31 +60,26 @@ camera:
   yaw_compensation: 0
   z_compensation: 0
 detection_model:
-  # 相对路径先按当前工作目录解析，找不到再到 vision 包 share 目录下解析；
-  # 也可用 launch 参数 detection_model_path 覆盖（绝对路径最稳）。
-  model_path: model/det_261112_fp16.engine
+  model_path: ./src/vision/model/det_261126_v8sp2_fp16.engine
   confidence_threshold: 0.2
   nms_threshold: 0.4
-  classnames: [Ball, Goalpost, LCross, TCross, XCross, PenaltyPoint, Opponent, Person]
+  classnames: [Ball, Goalpost, LCross, TCross, XCross, PenaltyPoint, Opponent, Person, Shoe]
   post_process:
     single_ball_assumption: false
     confidence_thresholds:
-      # Ball 沿用同事 2026-11-04 版取值；其余类别按本仓实测值。
-      Ball: 0.75
-      Goalpost: 0.2
+      Ball: 0.7
+      Goalpost: 0.4
       LCross: 0.4
       TCross: 0.4
       XCross: 0.4
-      PenaltyPoint: 0.1
+      PenaltyPoint: 0.5
       Opponent: 0.6
       Person: 0.6
+      Shoe: 0.4
 segmentation_model:
-  model_path: model/seg_261112_fp16.engine
+  model_path: ./src/vision/model/seg_261112_fp16.engine
   confidence_threshold: 0.3
   nms_threshold: 0.9
-  # -1 = 不按类别过滤（seg_261112 单类模型）；
-  # 回退多类模型（football_20260701 / 仿真 sim_data_seg_0126）时改回 1。
-  field_line_class_id: -1
 use_depth: true
 ball_pose_estimator:
   use_depth: true
@@ -102,7 +91,7 @@ ball_pose_estimator:
   fitting_distance_threshold: 0.01
   minimum_cluster_size: 100
   minimum_inlier_ratio: 0.4
-  filter_distance: 1.2
+  filter_distance: 1.25
   check_ball_height: true
 human_like_pose_estimator:
   use_depth: false
@@ -117,8 +106,10 @@ calibration:
   offset:
     exclude_distance: 2.0
     zero_translation: true
-    field_marker_path: ./src/vision/config/field.yaml  # 相对于当前工作目录
-  # 手眼标定结果因整机而异，请写入 vision_local.yaml（见模板）。
+    field_marker_path: ./src/vision/config/field.yaml
+  handeye:
+    calibration_time: 2000-01-01-09-29-08
+    reprojection_error: 3.5616553263245252
 misc:
   save_data_nonstationary: true
 robot_name: "" # If there are multiple robots, specify the name, e.g., "robot0", "robot1", etc. Leave empty for a single robot

@@ -3,7 +3,7 @@
 <package format="3">
   <name>vision_interface</name>
   <version>1.0.0</version>
-  <description>Message definitions shared by the vision and brain nodes.</description>
+  <description>booset vision interface</description>
   <maintainer email="dev@robotcup.local">Soccer Team</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,11 +13,11 @@
   <depend>std_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+  
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
-
-  <member_of_group>rosidl_interface_packages</member_of_group>
 
   <export>
     <build_type>ament_cmake</build_type>

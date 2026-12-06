@@ -15,24 +15,8 @@ using namespace std;
 
 /* ------------------ Struct ------------------------*/
 
-// Field dimensions: measurements parallel to the baseline are lengths,
-// measurements perpendicular to the baseline are widths. Names align with rules.
-struct FieldDimensions
-{
-    double length;            // Field length
-    double width;             // Field width
-    double penaltyDist;       // Distance from penalty mark to baseline
-    double goalWidth;         // Goal width
-    double circleRadius;      // Center circle radius
-    double penaltyAreaLength; // Penalty area length
-    double penaltyAreaWidth;  // Penalty area width
-    double goalAreaLength;    // Goal area length
-    double goalAreaWidth;     // Goal area width
-                              // Note: naming is chosen to align with competition rules.
-};
-const FieldDimensions FD_KIDSIZE{9, 6, 1.5, 2.6, 0.75, 2, 5, 1, 3};
-const FieldDimensions FD_ADULTSIZE{14, 8.5, 2.1, 2.6, 1.5, 3, 5.8, 1, 4};
-const FieldDimensions FD_ROBOLEAGUE{22, 14, 3.6, 2.6, 2, 2.25, 6.9, 0.75, 3.9};
+// 场地尺寸与标线中心坐标的统一定义。
+#include "field_dimensions.h"
 
 // Pose2D: records a 2D point and orientation
 struct Pose2D

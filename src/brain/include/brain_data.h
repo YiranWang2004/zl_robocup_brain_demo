@@ -8,7 +8,6 @@
 #include <Eigen/Dense> 
 
 #include "types.h"
-#include "own_restart.h"
 #include "RoboCupGameControlData.h"
 
 using namespace std;
@@ -24,13 +23,11 @@ public:
     BrainData();
     /* ------------------------------------ Match-related state variables ------------------------------------ */
 
-    OwnRestart ownRestart;
-    int restartReceiver = 0;
     int score = 0;
     int oppoScore = 0;
     int secsRemaining = 0;  // Remaining match time (seconds)
-    int penalty[MAX_NUM_PLAYERS];
-    int oppoPenalty[MAX_NUM_PLAYERS];
+    int penalty[HL_MAX_NUM_PLAYERS]; 
+    int oppoPenalty[HL_MAX_NUM_PLAYERS]; 
     bool isKickingOff = false; 
     rclcpp::Time kickoffStartTime; 
     bool isFreekickKickingOff = false; 
@@ -110,13 +107,12 @@ public:
     }
 
 
-    Point2D kickTarget{0.0, 0.0};
     double kickDir = 0.; 
     string kickType = "shoot"; 
     bool isDirectShoot = false; 
 
 
-    TMStatus tmStatus[MAX_NUM_PLAYERS];
+    TMStatus tmStatus[HL_MAX_NUM_PLAYERS]; 
     int tmCmdId = 0; 
     rclcpp::Time tmLastCmdChangeTime; 
     int tmMyCmd = 0; 
@@ -135,8 +131,9 @@ public:
     rclcpp::Time discoveryMsgTime;
     int sendId = 0;
     rclcpp::Time sendTime;
-    int receiveId[MAX_NUM_PLAYERS];
-    rclcpp::Time receiveTime[MAX_NUM_PLAYERS];
+    int receiveId[HL_MAX_NUM_PLAYERS];
+    rclcpp::Time receiveTime[HL_MAX_NUM_PLAYERS]; 
+    string tmIP;
     
 
     RobotRecoveryState recoveryState = RobotRecoveryState::IS_READY;

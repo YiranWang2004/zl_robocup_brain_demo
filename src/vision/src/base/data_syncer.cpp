@@ -1,10 +1,19 @@
-#include "robot_vision/base/data_syncer.hpp"
+#include "soccer_vision/base/data_syncer.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <regex>
 
-namespace robot_vision {
+namespace soccer_vision {
+
+namespace {
+constexpr std::int64_t kMaxPoseTimeDiffNs = 20'000'000;
+constexpr auto kPoseWaitTimeout = std::chrono::milliseconds(30);
+}
 
 void DataSyncer::LoadData(const std::string &data_dir) {
     if (!std::filesystem::is_directory(data_dir)) {
@@ -39,8 +48,13 @@ void DataSyncer::AddDepth(const DepthDataBlock &depth_data) {
 }
 
 void DataSyncer::AddPose(const PoseDataBlock &pose_data) {
-    std::lock_guard<std::mutex> lock(pose_buffer_mutex_);
-    pose_buffer_.push_back(pose_data);
+    {
+        std::lock_guard<std::mutex> lock(pose_buffer_mutex_);
+        pose_buffer_.push_back(pose_data);
+    }
+    if (pose_data.timestamp_ns > 0) {
+        pose_buffer_updated_.notify_all();
+    }
 }
 
 SyncedDataBlock DataSyncer::getSyncedDataBlock() {
@@ -91,23 +105,76 @@ SyncedDataBlock DataSyncer::getSyncedDataBlock() {
     return synced_data;
 }
 
+bool DataSyncer::MatchStampedPose(std::int64_t color_timestamp_ns, PoseDataBlock &matched_pose, PoseSyncInfo &info) {
+    std::unique_lock<std::mutex> lock(pose_buffer_mutex_);
+    const PoseDataBlock *closest_pose = nullptr;
+    auto smallest_diff = std::numeric_limits<std::int64_t>::max();
+    // Source-stamped poses can arrive out of order, so check the whole cache.
+    for (auto it = pose_buffer_.crbegin(); it != pose_buffer_.crend(); ++it) {
+        if (it->timestamp_ns <= 0) continue;
+        const auto diff = std::abs(it->timestamp_ns - color_timestamp_ns);
+        if (diff < smallest_diff) {
+            smallest_diff = diff;
+            closest_pose = &*it;
+            if (diff == 0) break;
+        }
+    }
+    if (!closest_pose) return false;
+
+    const auto pose_offset = closest_pose->timestamp_ns - color_timestamp_ns;
+    info.offset_ms = pose_offset / 1e6;
+    if (pose_offset > kMaxPoseTimeDiffNs) {
+        info.status = PoseSyncInfo::Status::TooNew;
+        return false;
+    }
+    if (pose_offset >= -kMaxPoseTimeDiffNs) {
+        matched_pose = *closest_pose;
+        info.status = PoseSyncInfo::Status::Matched;
+        return true;
+    }
+
+    const auto wait_start = std::chrono::steady_clock::now();
+    const auto deadline = wait_start + kPoseWaitTimeout;
+    while (pose_buffer_updated_.wait_until(lock, deadline) == std::cv_status::no_timeout &&
+           std::chrono::steady_clock::now() < deadline) {
+        // A burst can add several poses before the RGB callback wakes. Use the newest
+        // in-window pose so an eligible update is not lost if another pose follows it.
+        const auto newest_match = std::find_if(pose_buffer_.crbegin(), pose_buffer_.crend(),
+                                               [color_timestamp_ns](const PoseDataBlock &pose) {
+            return pose.timestamp_ns > 0 &&
+                   std::abs(pose.timestamp_ns - color_timestamp_ns) < kMaxPoseTimeDiffNs;
+        });
+        if (newest_match != pose_buffer_.crend()) {
+            matched_pose = *newest_match;
+            info.offset_ms = (matched_pose.timestamp_ns - color_timestamp_ns) / 1e6;
+            info.wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - wait_start).count();
+            info.status = PoseSyncInfo::Status::Matched;
+            return true;
+        }
+    }
+    info.wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wait_start).count();
+    info.status = PoseSyncInfo::Status::TimedOut;
+    return false;
+}
+
 SyncedDataBlock DataSyncer::getSyncedDataBlock(const ColorDataBlock &color_data) {
     SyncedDataBlock synced_data;
     synced_data.color_data = color_data;
 
-    DepthBuffer depth_buffer_cp;
-    {
-        std::lock_guard<std::mutex> lock(depth_buffer_mutex_);
-        depth_buffer_cp = depth_buffer_;
-    }
-    PoseBuffer pose_buffer_cp;
-    {
-        std::lock_guard<std::mutex> lock(pose_buffer_mutex_);
-        pose_buffer_cp = pose_buffer_;
+    const bool use_source_stamps = color_data.timestamp_ns > 0;
+    if (use_source_stamps && !MatchStampedPose(color_data.timestamp_ns, synced_data.pose_data, synced_data.pose_sync)) {
+        return synced_data;
     }
 
-    double color_timestamp = color_data.timestamp;
+    const double color_timestamp = color_data.timestamp;
     if (enable_depth_) {
+        DepthBuffer depth_buffer_cp;
+        {
+            std::lock_guard<std::mutex> lock(depth_buffer_mutex_);
+            depth_buffer_cp = depth_buffer_;
+        }
         double smallest_depth_timestamp_diff = DBL_MAX;
         for (DepthBuffer::reverse_iterator it = depth_buffer_cp.rbegin(); it != depth_buffer_cp.rbegin() + kDepthBufferLength; ++it) {
             double diff = std::abs(it->timestamp - color_timestamp);
@@ -122,6 +189,14 @@ SyncedDataBlock DataSyncer::getSyncedDataBlock(const ColorDataBlock &color_data)
         }
     }
 
+    if (use_source_stamps) return synced_data;
+
+    PoseBuffer pose_buffer_cp;
+    {
+        std::lock_guard<std::mutex> lock(pose_buffer_mutex_);
+        pose_buffer_cp = pose_buffer_;
+    }
+
     double smallest_pose_timestamp_diff = DBL_MAX;
     for (PoseBuffer::reverse_iterator it = pose_buffer_cp.rbegin(); it != pose_buffer_cp.rbegin() + kPoseBufferLength; ++it) {
         double diff = std::abs(it->timestamp - color_timestamp);
@@ -132,7 +207,11 @@ SyncedDataBlock DataSyncer::getSyncedDataBlock(const ColorDataBlock &color_data)
             break;
         }
     }
+    if (synced_data.pose_data.timestamp > 0.0) {
+        synced_data.pose_sync.status = PoseSyncInfo::Status::Matched;
+        synced_data.pose_sync.offset_ms = (synced_data.pose_data.timestamp - color_timestamp) * 1000.0;
+    }
     return synced_data;
 }
 
-} // namespace robot_vision
+} // namespace soccer_vision
