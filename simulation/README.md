@@ -38,14 +38,15 @@ Large 使用 server 参数 `--rules lf_26 --field hsl_l_26`，两队使用 `--fi
 
 给 server 加 `--rgbd`。无显示器时使用 `MUJOCO_GL=egl` 和 `--no-render`。Z01 模型的 `camera_mount`、分辨率和内参来自 server 的 `src/rcsssmj/resources/robots/Z01/robot.xml`。客户端可以通过 `--camera-model` 指定 server 使用的模型文件。
 
-使用 PCL 开发库和 ONNX Runtime C++ 头文件及库构建带视觉的客户端。
+仿真 ONNX 和实机 TensorRT 模型都存放在 `src/vision/model/`，通过 Git LFS 获取权重。使用 PCL 和 ONNX Runtime C++ 开发库构建客户端。
 
 ```bash
+git lfs pull
 cmake -S simulation -B simulation/build-rgbd -DZ01_RGBD_VISION=ON
 cmake --build simulation/build-rgbd -j4
 ```
 
-每队改用 `./simulation/build-rgbd/run_player`，并追加 `--rgbd --detection-model "$DET" --segmentation-model "$SEG"`。这两个参数分别指定兼容上游模型接口的球等目标检测和场线分割 ONNX。彩色图、深度和 `/robot/head_to_base` 按采集时间输入上游 `soccer_vision`。普通构建可用 `--rgbd --no-com --test-cmd 0,0,0 --duration 2` 检查帧传输。
+每队改用 `./simulation/build-rgbd/run_player` 并追加 `--rgbd`，每台机器人加载两个视觉 ONNX。`sim_data_det_0126_z01.onnx` 检测球、门柱和 L／T／X 型交点等目标，`sim_data_seg_0126.onnx` 分割场线。可通过 `--detection-model` 和 `--segmentation-model` 指定其他兼容 ONNX。彩色图、深度和 `/robot/head_to_base` 按采集时间输入上游 `soccer_vision`。普通构建可用 `--rgbd --no-com --test-cmd 0,0,0 --duration 2` 检查帧传输。
 
 ## 检查
 

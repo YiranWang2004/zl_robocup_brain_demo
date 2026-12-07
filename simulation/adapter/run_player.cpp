@@ -107,7 +107,7 @@ Args parse(int argc, char **argv) {
                       "--num N  run a single player (default: 1)\n  "
                       "--field middle|large --localization truth|measured --num-players 3\n  "
                       "--models-dir PATH --sim-speed FACTOR --duration SECONDS --telemetry CSV\n  "
-                      "--rgbd --detection-model FILE.onnx --segmentation-model FILE.onnx\n  "
+                      "--rgbd [--detection-model FILE.onnx --segmentation-model FILE.onnx]\n  "
                       "--camera-model /path/to/server/Z01/robot.xml\n  "
                       "--test-cmd vx,vy,wz --test-kick-at SECONDS --no-com");
             std::exit(0);
@@ -119,9 +119,22 @@ Args parse(int argc, char **argv) {
 #ifndef Z01_RGBD_VISION
         throw std::runtime_error("RGB-D competition requires a build with -DZ01_RGBD_VISION=ON");
 #else
-        for (const auto &model : {a.detection_model, a.segmentation_model})
+        const auto model_dir = std::filesystem::absolute(a.assets) / "src/vision/model";
+        if (a.detection_model.empty())
+            a.detection_model = (model_dir / "sim_data_det_0126_z01.onnx").string();
+        if (a.segmentation_model.empty())
+            a.segmentation_model = (model_dir / "sim_data_seg_0126.onnx").string();
+        for (const auto &model : {a.detection_model, a.segmentation_model}) {
             if (!std::filesystem::is_regular_file(model) || std::filesystem::path(model).extension() != ".onnx")
-                throw std::runtime_error("RGB-D competition requires --detection-model and --segmentation-model ONNX files");
+                throw std::runtime_error("RGB-D needs an ONNX model at " + model +
+                    ". Run git lfs pull to retrieve repository models or pass model paths.");
+
+            constexpr char lfs_marker[] = "version https://git-lfs.github.com/spec/v1";
+            std::string header(sizeof(lfs_marker) - 1, '\0');
+            std::ifstream weights(model, std::ios::binary);
+            if (weights.read(header.data(), header.size()) && header == lfs_marker)
+                throw std::runtime_error("RGB-D model is a Git LFS pointer: " + model + ". Run git lfs pull.");
+        }
 #endif
     }
     if (a.client.models.empty())
