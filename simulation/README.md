@@ -4,14 +4,15 @@
 
 ## 本机构建
 
-需要 C++17、CMake、Eigen3、OpenCV、LibXml2、yaml-cpp 和 Python 3.11+。从仓库根目录导入本机的官方 Z01 发行包。
+需要 C++17、CMake、Eigen3、OpenCV、LibXml2、yaml-cpp 和 Python 3.11+。从仓库根目录运行以下命令。安装过程默认使用 `simulation/runtime/` 中通过 Git LFS 管理的官方 Z01 发行包，将完整运行时解压到 `simulation/.local/runtime/`，并将仿真所需的模型、头文件和静态库导入 `simulation/.local/motion/`。
 
 ```bash
-python3 simulation/setup.py --runtime ../Z01/local/zl_robot --server ../dancer-rcssservermj
+git lfs pull
+python3 simulation/setup.py --server ../dancer-rcssservermj
 ctest --test-dir simulation/build --output-on-failure
 ```
 
-已有可用的本机运行资产时，可将 `simulation/.local` 指向该运行目录，再执行 `cmake -S simulation -B simulation/build` 和 `cmake --build simulation/build -j4`。资产版本与许可见 [PROVENANCE.md](PROVENANCE.md)。
+也可以用 `--runtime PATH` 指定同版本的官方归档或已解压目录。已有可用的本机运行资产时，可将 `simulation/.local` 指向该运行目录，再执行 `cmake -S simulation -B simulation/build` 和 `cmake --build simulation/build -j4`。资产版本与许可见 [PROVENANCE.md](PROVENANCE.md)。
 
 ## 3v3 比赛
 

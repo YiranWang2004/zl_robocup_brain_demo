@@ -1,2 +1,4 @@
 *.engine filter=lfs diff=lfs merge=lfs -text
 src/vision/model/*.onnx filter=lfs diff=lfs merge=lfs -text
+simulation/runtime/*.tar.gz filter=lfs diff=lfs merge=lfs -text
+simulation/runtime/*.sig binary

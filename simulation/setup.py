@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import the separately licensed local Z01 runtime and build the native client."""
+"""Install the official Z01 runtime and build the native simulation client."""
 import argparse
 import hashlib
 import json
@@ -7,7 +7,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,10 +23,64 @@ def local_python(base_python: str) -> str:
     return python
 
 
+def extract_runtime(runtime: Path, archive: dict, cache: Path) -> Path:
+    if not runtime.is_file():
+        raise RuntimeError(f'Missing runtime archive: {runtime}. Run git lfs pull or use --runtime.')
+    digest = hashlib.sha256()
+    with runtime.open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    if digest.hexdigest() != archive['sha256']:
+        raise RuntimeError(f'Runtime archive checksum mismatch: {runtime}. '
+                           'Run git lfs pull if the checkout contains an LFS pointer.')
+
+    extracted = cache/f"{archive['root']}-{archive['sha256'][:12]}"
+    if extracted.is_dir():
+        return extracted
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='unpack-', dir=cache) as temporary:
+        with tarfile.open(runtime, 'r|gz') as package:
+            package.extractall(temporary, filter='data')
+        package_root = Path(temporary)/archive['root']
+        try:
+            package_root.rename(extracted)
+        except OSError:
+            if not extracted.is_dir():
+                raise
+    return extracted
+
+
+def import_runtime(runtime: Path, target: Path, manifest: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    installed = runtime if runtime.is_dir() else extract_runtime(runtime, manifest['archive'], target.parent/'runtime')
+    with TemporaryDirectory(prefix='runtime-', dir=target.parent) as temporary:
+        staging = Path(temporary)
+        for entry in manifest['files']:
+            source = installed/entry['source']
+            if not source.is_file():
+                raise RuntimeError(f'Missing official runtime asset: {source}')
+            if hashlib.sha256(source.read_bytes()).hexdigest() != entry['sha256']:
+                raise RuntimeError(f'Asset version differs from tested {manifest["runtime_version"]}: {source}')
+            staged = staging/entry['destination']
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, staged)
+        metadata = {**manifest, 'runtime': str(installed), 'runtime_source': str(runtime)}
+        (staging/'source.json').write_text(json.dumps(metadata, indent=2)+'\n')
+
+        for entry in manifest['files']:
+            relative = entry['destination']
+            destination = target/relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (staging/relative).replace(destination)
+        (staging/'source.json').replace(target/'source.json')
+    print(f'Imported local runtime assets into {target}. License: {target / "LICENSE"}', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--runtime', type=Path, default=ROOT.parent/'Z01/local/zl_robot',
-                        help='Extracted official v1.2.26 amd64 zl_robot directory')
+    parser.add_argument('--runtime', type=Path,
+                        help='Official v1.2.26 amd64 zl_robot archive or extracted directory '
+                             '(defaults to the archive in simulation/runtime)')
     parser.add_argument('--server', type=Path, default=ROOT.parent/'dancer-rcssservermj')
     parser.add_argument('--python', default=sys.executable, help='Python 3.11+ for the private venv')
     parser.add_argument('--vision-from', type=Path, metavar='REPO',
@@ -39,22 +95,9 @@ def main():
         return
     if platform.machine() not in ('x86_64', 'AMD64'):
         raise RuntimeError('This runtime and bundled ONNX Runtime build require Linux x86_64')
-    runtime = args.runtime.resolve()
     manifest = json.loads((ROOT/'simulation/config/runtime_manifest.json').read_text())
-    # Verify all sources before replacing any previously imported files.
-    for entry in manifest['files']:
-        source = runtime/entry['source']
-        if not source.is_file():
-            raise RuntimeError(f'Missing official runtime asset: {source}')
-        if hashlib.sha256(source.read_bytes()).hexdigest() != entry['sha256']:
-            raise RuntimeError(f'Asset version differs from tested {manifest["runtime_version"]}: {source}')
-    target = ROOT/'simulation/.local/motion'
-    for entry in manifest['files']:
-        dest = target/entry['destination']
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(runtime/entry['source'], dest)
-    (target/'source.json').write_text(json.dumps({'runtime':str(runtime), **manifest}, indent=2)+'\n')
-    print(f'Imported local runtime assets into {target}; license: {target / "LICENSE"}', flush=True)
+    runtime = args.runtime or ROOT/'simulation/runtime'/manifest['archive']['filename']
+    import_runtime(runtime.resolve(), ROOT/'simulation/.local/motion', manifest)
     server = args.server.resolve()
     if not (server/'src/rcsssmj/resources/robots/Z01/robot.xml').is_file():
         raise RuntimeError(f'The server checkout must contain robots/Z01: {server}')
@@ -70,5 +113,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, subprocess.CalledProcessError, tarfile.TarError) as error:
         sys.exit(str(error))
