@@ -82,6 +82,34 @@ constexpr float kDefaultBallConfidence = 0.7F;
 constexpr float kDistantBallConfidence = 0.5F;
 constexpr double kBallConfidenceDistance = 6.0;
 constexpr double kBallSizeCheckDistance = 8.0;
+constexpr double kMinBallAspectRatio = 0.7;
+constexpr double kMaxBallAspectRatio = 1.45;
+constexpr int kBallAspectRatioEdgeMarginPx = 10;
+constexpr double kPercentScale = 100.0;
+constexpr double kUpperBodyHeightPercent = 60.0;
+constexpr double kMaxBallUpperBodyOverlap = 0.75;
+
+bool RejectBallBox(const cv::Rect &bbox, const cv::Size &image_size,
+                   const std::vector<cv::Rect2d> &scaled_upper_body_boxes) {
+    if (bbox.empty()) return true;
+
+    const bool near_image_edge = bbox.x <= kBallAspectRatioEdgeMarginPx ||
+        bbox.y <= kBallAspectRatioEdgeMarginPx ||
+        bbox.x + bbox.width >= image_size.width - 1 - kBallAspectRatioEdgeMarginPx ||
+        bbox.y + bbox.height >= image_size.height - 1 - kBallAspectRatioEdgeMarginPx;
+    if (!near_image_edge) {
+        const double aspect_ratio = static_cast<double>(bbox.width) / bbox.height;
+        if (aspect_ratio < kMinBallAspectRatio || aspect_ratio > kMaxBallAspectRatio) return true;
+    }
+
+    // Both rectangles use hundredths of a pixel on Y to keep the 60% cut exact.
+    const cv::Rect2d ball_box(bbox.x, bbox.y * kPercentScale, bbox.width, bbox.height * kPercentScale);
+    const double max_overlap_area = ball_box.area() * kMaxBallUpperBodyOverlap;
+    return std::any_of(scaled_upper_body_boxes.begin(), scaled_upper_body_boxes.end(),
+                       [&](const cv::Rect2d &upper_body_box) {
+                           return (ball_box & upper_body_box).area() > max_overlap_area;
+                       });
+}
 
 bool RejectBallProjection(const DetectionRes &detection, const Pose &eye_to_foot,
                           const Pose &projected_ball_foot, const Intrinsics &intr,
@@ -560,8 +588,10 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
     const float ball_confidence_floor = std::min(close_ball_confidence, kDistantBallConfidence);
     std::vector<soccer_vision::DetectionRes> filtered_detections;
     filtered_detections.reserve(detections.size());
+    std::vector<cv::Rect2d> scaled_upper_body_boxes;
     for (const auto &detection : detections) {
-        if (YoloV8Detector::kClassLabels[detection.class_id] == "Ball") {
+        const auto &class_name = YoloV8Detector::kClassLabels[detection.class_id];
+        if (class_name == "Ball") {
             ++ball_candidate_count;
             highest_ball_confidence = std::max(highest_ball_confidence, detection.confidence);
             // Discard only balls that cannot pass either distance-dependent threshold.
@@ -571,6 +601,11 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         } else if (enable_post_process_ && !confidence_map_.empty() &&
                    detection.confidence < confidence_map_[classnames_[detection.class_id]]) {
             continue;
+        }
+        if ((class_name == "Person" || class_name == "Opponent") && !detection.bbox.empty()) {
+            const auto &bbox = detection.bbox;
+            scaled_upper_body_boxes.emplace_back(bbox.x, bbox.y * kPercentScale, bbox.width,
+                                                 bbox.height * kUpperBodyHeightPercent);
         }
         filtered_detections.push_back(detection);
     }
@@ -615,6 +650,9 @@ void VisionNode::ProcessData(SyncedDataBlock &synced_data, vision_interface::msg
         }
         const bool is_ball = detection.class_name == "Ball";
         if (is_ball && single_ball_assumption_ && has_ball_detection) {
+            continue;
+        }
+        if (is_ball && RejectBallBox(detection.bbox, color.size(), scaled_upper_body_boxes)) {
             continue;
         }
 

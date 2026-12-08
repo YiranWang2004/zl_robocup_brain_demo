@@ -60,7 +60,7 @@ camera:
   yaw_compensation: 0
   z_compensation: 0
 detection_model:
-  model_path: ./src/vision/model/det_261126_v8sp2_fp16.engine
+  model_path: ./src/vision/model/det_261130_v8sp2_fp16.engine
   confidence_threshold: 0.2
   nms_threshold: 0.4
   classnames: [Ball, Goalpost, LCross, TCross, XCross, PenaltyPoint, Opponent, Person, Shoe]
