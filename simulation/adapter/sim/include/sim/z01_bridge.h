@@ -58,7 +58,7 @@ class Z01Bridge : public rclcpp::Node {
     std::deque<CameraPose> camera_history_;
     CameraIntrinsics published_calibration_;
     std::array<double, 3> command_{};
-    std::array<double, 2> head_{0, 0}, head_target_{0, 0};
+    std::optional<std::array<double, 3>> pending_head_;
     double first_time_ = -1, fallen_since_ = -1, recovered_since_ = -1, recovery_start_ = 0;
     double yaw_origin_ = 0, truth_x0_ = 0, truth_y0_ = 0;
     bool truth_origin_ = false, has_fallen_ = false, reset_policy_ = true;

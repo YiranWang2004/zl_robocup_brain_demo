@@ -56,6 +56,8 @@ endforeach()
 add_library(z01_motion STATIC ${ADAPTER}/sim/src/z01_policy.cpp)
 target_include_directories(z01_motion PUBLIC ${ADAPTER}/sim/include)
 target_link_libraries(z01_motion PUBLIC yaml-cpp Threads::Threads)
+add_subdirectory(${ADAPTER}/motor)
+add_dependencies(z01_motion z01_motor_transport)
 
 add_library(z01_bridge STATIC ${ADAPTER}/sim/src/z01_bridge.cpp ${ADAPTER}/sim/src/game_controller.cpp
             ${ADAPTER}/sim/src/camera_model.cpp)
@@ -64,8 +66,6 @@ add_executable(run_player ${ADAPTER}/run_player.cpp)
 target_compile_definitions(run_player PRIVATE Z01_ASSETS_DIR="${ROOT}")
 target_link_libraries(run_player PRIVATE z01_bridge)
 
-target_include_directories(z01_bridge PRIVATE ${CMAKE_CURRENT_LIST_DIR}/.local/motion/include)
-target_link_libraries(z01_bridge PUBLIC ${CMAKE_CURRENT_LIST_DIR}/.local/motion/librobot_common.a)
 add_executable(bridge_test ${ADAPTER}/sim/test/bridge_test.cpp)
 target_link_libraries(bridge_test PRIVATE z01_bridge)
 target_compile_options(bridge_test PRIVATE -UNDEBUG)

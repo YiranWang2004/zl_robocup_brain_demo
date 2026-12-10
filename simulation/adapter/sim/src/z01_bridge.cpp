@@ -1,6 +1,5 @@
 #include "sim/z01_bridge.h"
 #include "sim/game_controller.h"
-#include "robot_common/ankle_transform.hpp"
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
@@ -35,11 +34,7 @@ Z01Bridge::Z01Bridge(std::shared_ptr<Brain> b, ClientConfig c)
         [this](const robot_interfaces::msg::RobotIntent &m) { intent(m); });
     head_sub_ = create_subscription<robot_interfaces::msg::HeadControl>(
         "/robot/external/head_control", 10, [this](const robot_interfaces::msg::HeadControl &m) {
-            const auto [yaw_min, yaw_max] = camera_.yaw_limits();
-            const auto [pitch_min, pitch_max] = camera_.pitch_limits();
-            head_target_ = {
-                std::clamp(m.yaw * rad + (m.is_relative ? sample_.q[27] : 0), yaw_min, yaw_max),
-                std::clamp(m.pitch * rad + (m.is_relative ? sample_.q[28] : 0), pitch_min, pitch_max)};
+            pending_head_ = std::array<double, 3>{m.yaw, m.pitch, double(m.is_relative)};
         });
     state_pub_ = create_publisher<robot_interfaces::msg::RobotState>("/robot/state", 5);
     joints_pub_ =
@@ -294,8 +289,13 @@ void Z01Bridge::receive(const Perceptions &p, bool accept_localization) {
     if (active_ != Motion::recovery && fallen_since_ >= 0 && p.time - fallen_since_ >= .06 &&
         p.time - first_time_ > 1 && !has_fallen_) {
         has_fallen_ = true;
-        state_ = 11;
+        // A fall needs damping while waiting for Brain's recovery intent. Keep
+        // DAMP reserved for an explicit stop so Brain can still request walk.
+        if (state_ != 11)
+            state_ = 4;
+        command_ = {};
         switch_policy(Motion::walk);
+        reset_policy_ = true;
     }
     if (active_ == Motion::recovery) {
         if (rotation_(2, 2) > .8) {
@@ -459,63 +459,29 @@ void Z01Bridge::publish_game(const Perceptions &p) {
     brain_->gameControlCallback(*msg);
 }
 std::string Z01Bridge::action() {
-    sample_.command = command_;
-    const bool run_policy = sample_.time - first_time_ >= .12 && state_ == 6;
-    Targets targets;
-    if (!run_policy)
-        targets = motion_.reference();
-    else if (active_ == Motion::recovery) {
-        auto serial = sample_;
-        using Leg = Eigen::Vector<double, 6>;
-        for (int side = 0; side < 2; ++side) {
-            int start = 15 + side * 6;
-            Leg pos, vel, tor = Leg::Zero();
-            for (int i = 0; i < 6; ++i) {
-                pos[i] = sample_.q[start + i];
-                vel[i] = sample_.dq[start + i];
-            }
-            robot_common::ankle_transform::parallelToSeries(pos, vel, tor, side == 1);
-            for (int i = 0; i < 6; ++i) {
-                serial.q[start + i] = pos[i];
-                serial.dq[start + i] = vel[i];
-            }
-        }
-        targets = motion_.step(active_, serial, reset_policy_);
-        for (int side = 0; side < 2; ++side) {
-            int start = 15 + side * 6;
-            Leg pos, vel = Leg::Zero(), tor = Leg::Zero(), kp, kd;
-            for (int i = 0; i < 6; ++i) {
-                pos[i] = targets[start + i].q;
-                kp[i] = targets[start + i].kp;
-                kd[i] = targets[start + i].kd;
-            }
-            robot_common::ankle_transform::seriesToParallel(pos, vel, tor, kp, kd, side == 1);
-            for (int i = 0; i < 6; ++i) {
-                targets[start + i] = {pos[i], kp[i], kd[i]};
-            }
-        }
-    } else
-        targets = motion_.step(active_, sample_, reset_policy_);
+    const bool waiting_for_recovery = has_fallen_ && active_ != Motion::recovery;
+    const bool damping = state_ == 11 || waiting_for_recovery;
+    // READY can use the walk policy to balance with a zero velocity target
+    // without requesting permission for locomotion from the GameController.
+    const bool balancing = state_ == 4 && active_ == Motion::walk;
+    sample_.command = state_ == 6 && !damping ? command_ : std::array<double, 3>{};
+    const bool run_policy = !damping && sample_.time - first_time_ >= .12 && (state_ == 6 || balancing);
+    const auto commands = motion_.step(active_, sample_, reset_policy_, state_, run_policy, damping, pending_head_);
+    pending_head_.reset();
     if (run_policy) reset_policy_ = false;
-    if (active_ != Motion::kick && active_ != Motion::recovery)
-        for (int i = 0; i < 2; ++i) {
-            head_[i] += std::clamp(head_target_[i] - head_[i], -.08, .08);
-            targets[27 + i].q = head_[i];
-        }
-    if (state_ == 11)
-        for (auto &t : targets) {
-            t.kp = 0;
-            t.kd = 2;
-        }
     std::ostringstream out;
     out << std::fixed << std::setprecision(7);
-    for (const auto &t : targets)
-        if (!std::isfinite(t.q) || !std::isfinite(t.kp) || !std::isfinite(t.kd) ||
-            std::abs(t.q) > 10 || t.kp < 0 || t.kp > 10000 || t.kd < 0 || t.kd > 500)
-            throw std::runtime_error("invalid motor target after ankle conversion");
-    for (size_t i = 0; i < 29; ++i)
-        out << '(' << z01_joints[i] << ' ' << targets[i].q / rad << " 0 " << targets[i].kp << ' '
-            << targets[i].kd << " 0)";
+    auto write_target = [&](size_t index, const JointTarget &target) {
+        out << '(' << z01_joints[index] << ' ' << target.q / rad << ' ' << target.dq / rad
+            << ' ' << target.kp << ' ' << target.kd << ' ' << target.tau << ')';
+    };
+    for (size_t i = 0; i < commands.targets.size(); ++i)
+        write_target(i, commands.targets[i]);
+    for (const auto &step : commands.steps) {
+        out << "(motor_at " << step.offset << ' ';
+        for (const auto &[index, target] : step.targets) write_target(index, target);
+        out << ')';
+    }
     out << "(syn)";
     if (run_policy && active_ == Motion::kick && motion_.ended())
         switch_policy(Motion::walk);

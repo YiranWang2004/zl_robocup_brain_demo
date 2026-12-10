@@ -4,7 +4,7 @@
 
 ## 本机构建
 
-需要 C++17、CMake、Eigen3、OpenCV、LibXml2、yaml-cpp 和 Python 3.11+。从仓库根目录运行以下命令。安装过程默认使用 `simulation/runtime/` 中通过 Git LFS 管理的官方 Z01 发行包，将完整运行时解压到 `simulation/.local/runtime/`，并将仿真所需的模型、头文件和静态库导入 `simulation/.local/motion/`。
+需要 C++17、CMake、Eigen3、OpenCV、LibXml2、yaml-cpp、Python 3.11+ 和 ROS 2 Humble 开发环境。从仓库根目录运行以下命令。安装过程使用 `simulation/runtime/` 中通过 Git LFS 管理的官方 Z01 发行包，将完整运行时解压到 `simulation/.local/runtime/`，并将仿真所需的模型、头文件和静态库导入 `simulation/.local/motion/`。
 
 ```bash
 git lfs pull
@@ -13,6 +13,8 @@ ctest --test-dir simulation/build --output-on-failure
 ```
 
 也可以用 `--runtime PATH` 指定同版本的官方归档或已解压目录。已有可用的本机运行资产时，可将 `simulation/.local` 指向该运行目录，再执行 `cmake -S simulation -B simulation/build` 和 `cmake --build simulation/build -j4`。资产版本与许可见 [PROVENANCE.md](PROVENANCE.md)。
+
+`run_player` 会从同一构建目录启动 `z01_motor_transport`，并使用官方头部插值、模型切换平滑、关节路由和踝关节转换。运行比赛时使用支持 `motor_at` 指令的 server，使 200 Hz 电机目标在 50 Hz 仿真通信周期内按时生效。
 
 ## 3v3 比赛
 

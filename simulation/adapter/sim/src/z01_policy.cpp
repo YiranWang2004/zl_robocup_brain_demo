@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <poll.h>
 #include <signal.h>
@@ -65,8 +66,8 @@ Targets readTargets(const YAML::Node &node) {
     if (!node.IsSequence() || node.size() != targets.size())
         throw std::runtime_error("official motion response is missing joint targets");
     for (std::size_t i = 0; i < targets.size(); ++i) {
-        const auto values = readArray<3>(node[i]);
-        targets[i] = {values[0], values[1], values[2]};
+        const auto values = readArray<5>(node[i]);
+        targets[i] = {values[0], values[1], values[2], values[3], values[4]};
     }
     return targets;
 }
@@ -88,6 +89,7 @@ std::ostringstream motionRequest(const char *mode, Motion motion, const PolicySa
 } // namespace
 
 Z01Motion::Z01Motion(const std::string &assets, const std::string &models) {
+    const auto motor = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "z01_motor_transport";
     int pair[2]{};
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
         throw std::runtime_error("cannot create official motion socketpair");
@@ -99,7 +101,8 @@ Z01Motion::Z01Motion(const std::string &assets, const std::string &models) {
         if (!result) result = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
         std::string python = assets + "/simulation/.local/venv/bin/python";
         std::string script = assets + "/simulation/adapter/official_motion.py";
-        char *argv[] = {python.data(), script.data(), const_cast<char *>(models.c_str()), nullptr};
+        char *argv[] = {python.data(), script.data(), const_cast<char *>(models.c_str()),
+                        const_cast<char *>(motor.c_str()), nullptr};
         if (!result) result = posix_spawn(&worker_, python.c_str(), &actions, nullptr, argv, environ);
         posix_spawn_file_actions_destroy(&actions);
     }
@@ -171,7 +174,9 @@ std::string Z01Motion::exchange(const std::string &message) {
     throw std::runtime_error("official motion response exceeds size limit");
 }
 
-Targets Z01Motion::step(Motion motion, const PolicySample &sample, bool reset) {
+MotorCommands Z01Motion::step(Motion motion, const PolicySample &sample, bool reset,
+                             uint8_t state, bool run, bool damping,
+                             const std::optional<std::array<double, 3>> &head) {
     auto message = motionRequest("policy", motion, sample);
     message << ",\"euler\":";
     writeArray(message, sample.euler);
@@ -186,10 +191,28 @@ Targets Z01Motion::step(Motion motion, const PolicySample &sample, bool reset) {
     message << ",\"normal\":";
     if (sample.normal) writeArray(message, *sample.normal);
     else message << "null";
-    message << ",\"reset\":" << reset << '}';
+    message << ",\"reset\":" << reset << ",\"state\":" << int(state)
+            << ",\"run\":" << run << ",\"damping\":" << damping << ",\"head\":";
+    if (head) writeArray(message, *head);
+    else message << "null";
+    message << '}';
     const auto response = YAML::Load(exchange(message.str()));
     ended_ = response["ended"].as<bool>();
-    return readTargets(response["targets"]);
+    MotorCommands commands{readTargets(response["targets"]), {}};
+    for (const auto &step : response["steps"]) {
+        MotorStep timed{step[0].as<double>(), {}};
+        if (!std::isfinite(timed.offset) || timed.offset <= 0 || timed.offset >= .02)
+            throw std::runtime_error("invalid motor command offset");
+        for (const auto &target : step[1]) {
+            const auto values = readArray<6>(target);
+            if (values[0] < 0 || values[0] >= z01_joints.size() || std::floor(values[0]) != values[0])
+                throw std::runtime_error("invalid motor command joint index");
+            timed.targets.emplace_back(static_cast<std::size_t>(values[0]),
+                                       JointTarget{values[1], values[2], values[3], values[4], values[5]});
+        }
+        commands.steps.push_back(std::move(timed));
+    }
+    return commands;
 }
 
 OdometryResult Z01Motion::odometry(Motion motion, const PolicySample &sample, bool active) {

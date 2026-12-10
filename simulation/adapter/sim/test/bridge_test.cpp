@@ -2,6 +2,7 @@
 #include "sim/z01_bridge.h"
 #include <cassert>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 
 // Exercise the transport boundary without running the Brain behavior tree or physics.
@@ -17,6 +18,12 @@ int main(int argc, char **argv) {
     std::vector<std::string> order;
     nav_msgs::msg::Odometry odom;
     geometry_msgs::msg::Pose2D truth;
+    robot_interfaces::msg::RobotState driver_state;
+    std_msgs::msg::UInt8MultiArray recovery;
+    auto driver_sub = observer->create_subscription<robot_interfaces::msg::RobotState>(
+        "/robot/state", 10, [&](const robot_interfaces::msg::RobotState &msg) { driver_state = msg; });
+    auto recovery_sub = observer->create_subscription<std_msgs::msg::UInt8MultiArray>(
+        "/robot/recovery_state", 10, [&](const std_msgs::msg::UInt8MultiArray &msg) { recovery = msg; });
     auto os = observer->create_subscription<nav_msgs::msg::Odometry>("/robot/odometry/odom", 10,
                                                                      [&](const nav_msgs::msg::Odometry &m) {
                                                                          odom = m;
@@ -43,6 +50,9 @@ int main(int argc, char **argv) {
     cfg.models = argv[1];
     cfg.assets = argv[2];
     cfg.localization = "measured";
+    if (!std::filesystem::exists(cfg.camera_model_path()))
+        cfg.camera_model = (std::filesystem::path(cfg.assets).parent_path() /
+                            "rcssservermj/src/rcsssmj/resources/robots/Z01/robot.xml").string();
     {
         auto bridge = std::make_shared<sim::Z01Bridge>(brain, cfg);
         exec.add_node(bridge);
@@ -77,9 +87,42 @@ int main(int argc, char **argv) {
             assert(std::abs(actions[i].num(3) - reference.reference()[i].kp) < 1e-7);
             assert(std::abs(actions[i].num(4) - reference.reference()[i].kd) < 1e-7);
         }
+        auto head = observer->create_publisher<robot_interfaces::msg::HeadControl>(
+            "/robot/external/head_control", 10);
+        robot_interfaces::msg::HeadControl head_request;
+        head_request.yaw = 30.;
+        head_request.pitch = 10.;
+        head_request.is_relative = false;
+        p.joint_ax[27] = 12.;
+        p.joint_ax[28] = 4.;
+        p.time += .02;
+        ns += 20000000;
+        bridge->receive(p);
+        head->publish(head_request);
+        exec.spin_some();
+        actions = sim::parse_sexpr(bridge->action());
+        assert(actions.size() == 33);
+        for (size_t i = 0; i < 3; ++i) {
+            const auto &step = actions[29 + i];
+            assert(step.tag() == "motor_at");
+            assert(std::abs(step.num(1) - .005 * (i + 1)) < 1e-7);
+            const auto *yaw = step.find("head_yaw");
+            const auto *pitch = step.find("head_pitch");
+            assert(yaw && pitch);
+            assert(std::abs(yaw->num(1) - (12. + .6 * (i + 1))) < 1e-5);
+            assert(std::abs(pitch->num(1) - (4. + .2 * (i + 1))) < 1e-5);
+            assert(yaw->num(3) == 20. && yaw->num(4) == 2.);
+        }
+        const double walking_head_target = actions[27].num(1);
+        p.time += .02;
+        ns += 20000000;
+        bridge->receive(p);
         bridge->test_kick();
         assert(bridge->active_model() == "t4_kicking");
-        assert(sim::parse_sexpr(bridge->action()).size() == 30);
+        actions = sim::parse_sexpr(bridge->action());
+        assert(actions.size() == 30);
+        assert(actions[27].num(1) == walking_head_target);
+        assert(actions[27].num(4) == reference.reference()[27].kd);
         p.torso_quat = {std::cos(.6), std::sin(.6), 0, 0};
         p.time += .1;
         ns += 100000000;
@@ -90,6 +133,10 @@ int main(int argc, char **argv) {
         bridge->receive(p);
         exec.spin_some();
         assert(bridge->active_model() == "z01_pa_walk");
+        // Brain's manual stop guard should only see DAMP for an explicit stop.
+        assert(driver_state.state_name == "READY");
+        assert(recovery.data.size() == 3 && recovery.data[0] == 2);
+        assert(sim::parse_sexpr(bridge->action())[0].num(3) == 0.);
         robot_interfaces::msg::RobotIntent walk;
         walk.intent_type = "status";
         walk.command = "walk";
@@ -97,6 +144,15 @@ int main(int argc, char **argv) {
         exec.spin_some();
         assert(bridge->active_model() == "z01_amp_recovery");
         assert(sim::parse_sexpr(bridge->action()).size() == 30);
+        walk.command = "damp";
+        intents->publish(walk);
+        exec.spin_some();
+        p.time += .02;
+        ns += 20000000;
+        bridge->receive(p);
+        exec.spin_some();
+        assert(driver_state.state_name == "DAMP");
+        assert(sim::parse_sexpr(bridge->action())[0].num(3) == 0.);
     }
     cfg.localization = "truth";
     order.clear();

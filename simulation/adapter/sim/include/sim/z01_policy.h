@@ -5,6 +5,8 @@
 #include <optional>
 #include <string>
 #include <sys/types.h>
+#include <utility>
+#include <vector>
 
 namespace sim {
 
@@ -25,9 +27,19 @@ struct PolicySample {
 };
 
 struct JointTarget {
-    double q = 0, kp = 0, kd = 0;
+    double q = 0, dq = 0, tau = 0, kp = 0, kd = 0;
 };
 using Targets = std::array<JointTarget, 29>;
+
+struct MotorStep {
+    double offset;
+    std::vector<std::pair<std::size_t, JointTarget>> targets;
+};
+
+struct MotorCommands {
+    Targets targets;
+    std::vector<MotorStep> steps;
+};
 
 struct OdometryResult {
     std::array<double, 2> position{};
@@ -43,7 +55,9 @@ public:
     Z01Motion(const Z01Motion &) = delete;
     Z01Motion &operator=(const Z01Motion &) = delete;
 
-    Targets step(Motion motion, const PolicySample &sample, bool reset);
+    MotorCommands step(Motion motion, const PolicySample &sample, bool reset,
+                       uint8_t state, bool run, bool damping,
+                       const std::optional<std::array<double, 3>> &head);
     OdometryResult odometry(Motion motion, const PolicySample &sample, bool active);
     const Targets &reference() const { return reference_; }
     bool ended() const { return ended_; }
