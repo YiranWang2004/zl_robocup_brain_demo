@@ -83,16 +83,7 @@ def main():
                              '(defaults to the archive in simulation/runtime)')
     parser.add_argument('--server', type=Path, default=ROOT.parent/'dancer-rcssservermj')
     parser.add_argument('--python', default=sys.executable, help='Python 3.11+ for the private venv')
-    parser.add_argument('--vision-from', type=Path, metavar='REPO',
-                        help='Import only the RGB-D ONNX models from dancer-robocupdemo-release')
     args = parser.parse_args()
-    if args.vision_from:
-        python = local_python(args.python)
-        if subprocess.run([python, '-c', 'import onnx'], stderr=subprocess.DEVNULL).returncode:
-            subprocess.run([python, '-m', 'pip', 'install', 'onnx==1.17.0'], check=True)
-        subprocess.run([python, str(ROOT/'simulation/import_vision_models.py'),
-                        str(args.vision_from.resolve())], check=True)
-        return
     if platform.machine() not in ('x86_64', 'AMD64'):
         raise RuntimeError('This runtime and bundled ONNX Runtime build require Linux x86_64')
     manifest = json.loads((ROOT/'simulation/config/runtime_manifest.json').read_text())

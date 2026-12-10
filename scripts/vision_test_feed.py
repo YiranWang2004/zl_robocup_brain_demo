@@ -14,8 +14,8 @@
   cd robocup_brain_demo && source install/setup.bash
   ros2 launch vision launch.py sim:=false save_data:=false \
     color_topic:=/test/color_image intrin_topic:=/test/camera_info depth_topic:=/test/depth \
-    detection_model_path:=$PWD/src/vision/model/sim_data_det_0126.onnx \
-    segmentation_model_path:=$PWD/src/vision/model/sim_data_seg_0126.onnx
+    detection_model_path:=$PWD/src/vision/model/det_261130_v8sp2.onnx \
+    segmentation_model_path:=$PWD/src/vision/model/seg_261112.onnx
 
   # 终端 3：验证
   ros2 topic hz --no-daemon /soccer/detection

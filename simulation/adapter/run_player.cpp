@@ -121,9 +121,9 @@ Args parse(int argc, char **argv) {
 #else
         const auto model_dir = std::filesystem::absolute(a.assets) / "src/vision/model";
         if (a.detection_model.empty())
-            a.detection_model = (model_dir / "sim_data_det_0126_z01.onnx").string();
+            a.detection_model = (model_dir / "det_261130_v8sp2.onnx").string();
         if (a.segmentation_model.empty())
-            a.segmentation_model = (model_dir / "sim_data_seg_0126.onnx").string();
+            a.segmentation_model = (model_dir / "seg_261112.onnx").string();
         for (const auto &model : {a.detection_model, a.segmentation_model}) {
             if (!std::filesystem::is_regular_file(model) || std::filesystem::path(model).extension() != ".onnx")
                 throw std::runtime_error("RGB-D needs an ONNX model at " + model +
