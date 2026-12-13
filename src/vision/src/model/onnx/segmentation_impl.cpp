@@ -72,6 +72,11 @@ YoloV8SegmentorONNX::~YoloV8SegmentorONNX() {
 }
 
 void YoloV8SegmentorONNX::Init(std::string model_path) {
+#ifdef Z01_SIM_TRT
+    trt_ = std::make_unique<rcss::TrtSession>(model_path, rcss::TrtSession::Model::Segmentation);
+    element_type_ = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    if (!data_buffer_) data_buffer_ = new float[model_input_size_.area() * 3];
+#else
     std::regex pattern("[\u4e00-\u9fa5]");
     bool result = std::regex_search(model_path, pattern);
     if (result) {
@@ -182,6 +187,7 @@ void YoloV8SegmentorONNX::Init(std::string model_path) {
     } catch (const std::exception &e) {
         throw std::runtime_error("segmentation onnx model init failed: " + std::string(e.what()));
     }
+#endif
 }
 
 template <typename T>
@@ -194,8 +200,12 @@ std::vector<soccer_vision::SegmentationRes> YoloV8SegmentorONNX::InferenceImpl(c
 
     // Run inference
     auto start = std::chrono::high_resolution_clock::now();
+#ifdef Z01_SIM_TRT
+    auto& output_tensors = trt_->run(input_tensor);
+#else
     auto output_tensors = session_->Run(options_, input_node_names_.data(), &input_tensor, 1, 
                                         output_node_names_.data(), output_node_names_.size());
+#endif
     auto end = std::chrono::high_resolution_clock::now();
     std::cout << "segmentation inference takes: " 
               << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() << "ms" << std::endl;

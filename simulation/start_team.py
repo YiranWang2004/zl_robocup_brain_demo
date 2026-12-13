@@ -21,7 +21,7 @@ def options(match, argv):
         description=__doc__, allow_abbrev=False)
     binary = parser.add_mutually_exclusive_group()
     binary.add_argument("--binary", type=Path)
-    binary.add_argument("--gpu", action="store_true", help="use build/rcss-gpu instead of build/rcss")
+    binary.add_argument("--gpu", action="store_true", help="use the TensorRT FP16 build and precompiled engines")
     if match:
         parser.add_argument("--only-team", choices=("a", "b", "both"), default="both",
                             help="a = Blue 29, b = Red 30 (default: both)")
@@ -61,15 +61,16 @@ def options(match, argv):
 
     build = ROOT / "build" / ("rcss-gpu" if args.gpu else "rcss")
     player = args.binary or build / "z01_player"
-    if not player.is_file() or not os.access(player, os.X_OK):
-        parser.error(f"missing executable {player}, see simulation/README.md")
     if args.gpu:
-        lib = Path(os.getenv("GPU_LIB", ROOT.parent / "B-Human/Build/Linux/SimServer/OnnxGpu"))
-        if not (lib / "libonnxruntime_providers_cuda.so").is_file():
-            parser.error(f"set GPU_LIB to the ONNX Runtime CUDA library directory (tried {lib})")
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(lib), os.getenv("LD_LIBRARY_PATH")]))
+        from engines import PREPARE, engines
         if "ZROOT" in os.environ:
             os.environ.setdefault("CUDA_CACHE_PATH", str(Path(os.environ["ZROOT"]) / "cache/cuda"))
+        try:
+            engines(build)
+        except (OSError, RuntimeError) as error:
+            parser.error(f"{error}\nRun {PREPARE}")
+    elif not player.is_file() or not os.access(player, os.X_OK):
+        parser.error(f"missing executable {player}, see simulation/README.md")
     command = [player, "--players", str(args.players), "--field", args.field,
                "--home-side", args.home_side, "--host", args.host, "--port", str(args.port),
                "--runtime", args.runtime]

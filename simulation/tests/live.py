@@ -47,10 +47,10 @@ def server(root, field, players, interval=2, latency=2):
                 process.wait()
 
 
-def check_cuda(log, count=1):
+def check_trt(log, count=1):
     for model in ("Detection", "Segmentation"):
-        if log.count(f"[{model}] CUDA Execution Provider enabled") != count:
-            raise RuntimeError(f"expected {count} CUDA {model} sessions")
+        if log.count(f"[{model}] TensorRT FP16 enabled:") != count:
+            raise RuntimeError(f"expected {count} TensorRT FP16 {model} sessions")
 
 
 def monitor_command(port, cmd):
@@ -93,8 +93,8 @@ def match(opts, port, monitor, work):
             output = log.read_text(errors="replace")
             if code or "bind failed" in output:
                 raise RuntimeError("player failure")
-            if opts.cuda:
-                check_cuda(output, count)
+            if opts.gpu:
+                check_trt(output, count)
             lines = [line for line in output.splitlines() if "[rcss]" in line]
             ready = [line for line in lines if " cycles=100 " in line]
             final = [line for line in lines if f" cycles={cycles} " in line]
@@ -128,14 +128,14 @@ def main():
     parser.add_argument("server", type=Path)
     parser.add_argument("build", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--native", action="store_true", help="run the two ONNX models and Brain")
+    mode.add_argument("--native", action="store_true", help="run both vision models and Brain")
     mode.add_argument("--motion", action="store_true", help="test walking and fullbody odometry")
     mode.add_argument("--match", action="store_true", help="run actual players through Initial and Ready")
     mode.add_argument("--recovery", action="store_true", help="test a forward fall in Large 3v3 Ready")
     parser.add_argument("--cycles", type=int, default=150, help="duration of --match (at least 150)")
     parser.add_argument("--runtime", type=Path, default=os.getenv("ZL_RUNTIME"))
     parser.add_argument("--players", type=int, choices=(3, 5), default=3)
-    parser.add_argument("--cuda", action="store_true", help="require both native models to use CUDA")
+    parser.add_argument("--gpu", action="store_true", help="require both native models to use TensorRT FP16")
     parser.add_argument("--teams", action="store_true", help="fill both rosters with probes or --match players")
     parser.add_argument("--field", choices=("large","middle"), default="large", help="native or match field")
     opts = parser.parse_args()
@@ -161,8 +161,8 @@ def main():
                                  text=True, timeout=100)
             print(run.stdout, run.stderr)
             run.check_returncode()
-            if opts.cuda:
-                check_cuda(run.stdout)
+            if opts.gpu:
+                check_trt(run.stdout)
         return
     for field, players, interval in (("large", 3, 2), ("large", 5, 3),
                                      ("middle", 3, 1), ("middle", 5, 2), ("large", 3, 0)):

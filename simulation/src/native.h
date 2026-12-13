@@ -10,6 +10,9 @@
 #include <memory>
 
 namespace rcss {
+#ifdef Z01_SIM_TRT
+std::string trtTarget();
+#endif
 struct MotionResult;
 struct Command {
     match_motion::Permission permission{};

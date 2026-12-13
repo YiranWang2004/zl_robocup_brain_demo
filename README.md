@@ -2,7 +2,7 @@
 
 ## 启动仿真比赛
 
-默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。在仓库根目录打开三个终端，依次运行。下方示例使用本机 GPU，使用默认 CPU 时去掉两处 `--gpu`。
+默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。首次使用 GPU 先运行一次 `bash scripts/prepare_sim_gpu.sh`。在仓库根目录打开三个终端，依次运行以下命令。两队的 `--gpu` 启用 TensorRT FP16，去掉后使用默认 CPU。
 
 **终端 1 · 服务器和 MuJoCo 窗口**
 

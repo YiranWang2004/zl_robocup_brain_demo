@@ -62,6 +62,12 @@ Options parse(int argc,char** argv) {
 }
 
 int main(int argc,char** argv) try {
+#ifdef Z01_SIM_TRT
+    if (argc == 2 && std::string(argv[1]) == "--trt-info") {
+        std::cout << rcss::trtTarget() << std::endl;
+        return 0;
+    }
+#endif
     const Options opt=parse(argc,argv);
     const Player& p=opt.player;
     // Load all models before joining the synchronous simulation.

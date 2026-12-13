@@ -4,7 +4,7 @@
 
 ## 启动仿真比赛
 
-默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。在仓库根目录打开三个终端，依次运行。下方示例使用本机 GPU，使用默认 CPU 时去掉两处 `--gpu`。
+默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。首次使用 GPU 先运行一次 `bash scripts/prepare_sim_gpu.sh`。在仓库根目录打开三个终端，依次运行以下命令。两队的 `--gpu` 启用 TensorRT FP16，去掉后使用默认 CPU。
 
 **终端 1 · 服务器和 MuJoCo 窗口**
 
@@ -88,15 +88,18 @@ cmake --build build/rcss -j8
 ctest --test-dir build/rcss --output-on-failure
 ```
 
-GPU 版使用单独的构建目录、同版本的头文件和库。启动脚本默认使用下方的库目录，可用 `GPU_LIB` 覆盖。本机验证使用 ONNX Runtime 1.22.0、CUDA 12、cuDNN 9 和 RTX 5090。原生推理代码在 CUDA 不可用时会回退 CPU，联测的 `--cuda` 会检查两个模型的 provider。
+### 准备 GPU
+
+`--gpu` 使用单独的 `build/rcss-gpu` 和本机 TensorRT FP16 引擎。准备命令会自动读取用户环境，构建球员，并用 `trtexec` 依次编译两个 batch 1 引擎。旧版 ONNX CUDA 程序无法通过启动检查。GPU 不可用或引擎不匹配时会报错退出。
 
 ```bash
-export GPU_INC="$PWD/../B-Human/Util/onnxruntime/include"
-export GPU_LIB="$PWD/../B-Human/Build/Linux/SimServer/OnnxGpu"
-cmake -S simulation -B build/rcss-gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DONNXRUNTIME_INCLUDE_DIR="$GPU_INC" -DONNXRUNTIME_LIBRARY="$GPU_LIB/libonnxruntime.so.1"
-cmake --build build/rcss-gpu -j8
+bash scripts/prepare_sim_gpu.sh
 ```
+
+* 除上述开发依赖和两个 LFS 模型外，还需要 TensorRT 10 SDK（含 `bin/trtexec`、`include/`、`lib/`）和 CUDA 12 SDK（含 `include/`、`lib64/`）。本机 RTX 5090 使用 TensorRT 10.14.1 和 CUDA 12.9，默认目录分别为 `~/.local/share/zl-rcss/tensorrt-10.14.1` 和 `~/.local/share/zl-rcss/cuda-12.9`。其他安装位置可在准备时指定 `TRT_ROOT`、`CUDA_ROOT`。
+* 引擎、校验信息和构建日志在 `build/rcss-gpu/engines/`。更换模型、GPU 型号或运行库后重新执行准备命令。它会复用校验通过的引擎。引擎由本机从 ONNX 生成，请勿加载来源不可信的引擎。
+* 每个球员独立运行检测和分割。两个网络内部允许 FP16 计算，输入和输出保持 FP32。仿真继续用原生 VisionNode 的前后处理，仓库内的 ONNX Runtime 在 GPU 构建中仅提供 CPU 张量容器。启动成功后每份球员日志应各有一条 `[Detection] TensorRT FP16 enabled` 和 `[Segmentation] TensorRT FP16 enabled`。
+* 用 GPU 运行单个球员时，加载环境后执行 `build/rcss-gpu/z01_player --number 2`。运行单队也可以使用 `python3 simulation/start_team.py --gpu`。
 
 ### 外部运控及 Python
 
@@ -115,19 +118,29 @@ SERVER=../dancer-rcssservermj
 "$SPY" -B simulation/tests/live.py "$SERVER" build/rcss --native
 "$SPY" -B simulation/tests/live.py "$SERVER" build/rcss --motion
 "$SPY" -B simulation/tests/live.py "$SERVER" build/rcss --match
-export GPU_LIB="${GPU_LIB:-$PWD/../B-Human/Build/Linux/SimServer/OnnxGpu}"
-export LD_LIBRARY_PATH="$GPU_LIB:$LD_LIBRARY_PATH" CUDA_CACHE_PATH="$ZROOT/cache/cuda"
-"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --native --cuda
-"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --match --teams --cuda --field middle --players 5
-"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --recovery --cuda
-"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --match --cycles 3400 --cuda
+"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --native --gpu
+"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --match --teams --gpu --field middle --players 5
+"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --recovery --gpu
+"$SPY" -B simulation/tests/live.py "$SERVER" build/rcss-gpu --match --cycles 3400 --gpu
 ```
 
 `--recovery` 在独立服务器上使用监视器让 2 号球员在 Ready 阶段向前倒地，检查起身、恢复行走和直立状态。`--match --cycles N` 可延长联测，比赛阶段和是否触球由实际裁判和球员决定。测试与正式队伍使用相同的本机队友端口，请分开运行。
 
-### 本机验证记录
+### TensorRT FP16 验证记录
 
-在 demo `49a79b2` 和服务器 `359f2cb` 的基础上应用本次修改。以下均为仿真测试，未进行完整上下半场比赛或实机验收。
+本机使用 RTX 5090 和服务器 `ba6aef6`，每名球员独立运行两份引擎。CPU、GPU 构建各通过 25 项 CTest。重复执行准备命令复用了两个引擎。Middle 5v5 的 10 名球员均完成 150 个周期并进入 Ready。
+
+| Large 3v3 | 结果 |
+| --- | --- |
+| 无窗口，同一台机器分别运行 700 个周期 | 按六名球员均完成第 100 至 650 周期的墙钟时间估算，首版 ONNX CUDA 约 0.57 倍速，TensorRT FP16 约 0.92 倍速 |
+| MuJoCo 窗口，按首屏命令分队启动 | 连续 2,000 个控制周期约 0.88 倍速，双方进入 Playing，六名球员均为 `skipped=0` |
+| 同图回放 | 取六名球员的 108 张仿真画面，按实机各类别分数阈值筛选。同帧同类、框 IoU ≥ 0.5 时一对一匹配，ONNX CUDA 的 919 个框中有 918 个匹配，58 个球框全部匹配。每帧合并场线掩码后，平均 IoU 约 0.991 |
+
+同图回放衡量两个后端的一致性。一个 L 形交点的得分由 0.400301 变为 0.399902，低于原阈值 0.4。保留实机阈值，未做完整比赛、实机或人工标注精度验收。
+
+### 首版 ONNX 适配验证记录
+
+以下为 demo `76ddfd4` 和服务器 `ba6aef6` 的首版记录，其中 GPU 使用 ONNX CUDA。均为仿真测试，未进行完整上下半场比赛或实机验收。
 
 | 测试 | 结果 |
 | --- | --- |

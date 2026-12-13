@@ -45,9 +45,16 @@ void setup(const Player& player, const std::string& role, const std::string& fie
     p.set("save_data",false);
     p.set("save_depth",false);
     auto model = [&](std::string file) {
+#ifdef Z01_SIM_TRT
+        const auto path = (std::filesystem::path(Z01_ENGINE_DIR) /
+                           std::filesystem::path(file).replace_extension(".engine")).string();
+        if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path)<1024)
+            throw std::runtime_error("missing engine " + path + ", run bash scripts/prepare_sim_gpu.sh");
+#else
         const auto path = root+"vision/model/"+file;
         if (!std::filesystem::exists(path) || std::filesystem::file_size(path)<1024)
             throw std::runtime_error("missing model, run git lfs pull for "+path);
+#endif
         return path;
     };
     p.set("detection_model_path", model("det_261130_v8sp2.onnx"));
