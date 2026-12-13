@@ -1,5 +1,33 @@
 # Z01 RoboCup Brain Demo
 
+## 启动仿真比赛
+
+默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。在仓库根目录打开三个终端，依次运行。下方示例使用本机 GPU，使用默认 CPU 时去掉两处 `--gpu`。
+
+**终端 1 · 服务器和 MuJoCo 窗口**
+
+```bash
+bash scripts/start_sim_server.sh
+```
+
+**终端 2 · A 队 Blue（29 号队）**
+
+```bash
+bash scripts/start_sim_game.sh --only-team a --gpu
+```
+
+**终端 3 · B 队 Red（30 号队）**
+
+```bash
+bash scripts/start_sim_game.sh --only-team b --gpu
+```
+
+等两队都显示 **摆放完成**，点击 MuJoCo 窗口，按 **K** 让左队开球，或按 **J** 让右队开球。结束时先在两队终端按 `Ctrl+C`，再停止服务器。
+
+切换到 Middle 5v5 时，三条命令都加 `--field middle --players 5`。首次构建、无窗口开球和日志位置见 [仿真说明](simulation/README.md)。
+
+## 实机工作区
+
 按参考ZIP的 `src/brain + src/vision + src/interface` 工作区布局整理，使用当前足球源码。没有 `referee_ui/`、`robocup_demo/`、`src/game_controller/`、`src/detection_converter/`。
 
 ```text
@@ -10,7 +38,10 @@ zl_robocup_brain_demo/
 │   ├── vision/      # 相机图像处理、球与场线检测
 │   └── interface/   # 足球消息接口
 ├── third_party/     # 冻结本体接口、ONNX Runtime资源
+├── simulation/      # Z01 仿真构建、客户端和联测
 ├── scripts/
+│   ├── start_sim_server.sh
+│   ├── start_sim_game.sh
 │   ├── joint_test/nx_ctl.sh
 │   ├── board_configs/
 │   ├── pose_reporter.py
