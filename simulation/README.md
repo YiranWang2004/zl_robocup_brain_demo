@@ -1,10 +1,10 @@
 # Z01 在 dancer-rcssservermj 中比赛
 
-本机已配置运行环境，启动脚本自动加载依赖。新机器先看[构建和依赖](#构建和依赖)。
+新机器先按[仓库首页](../README.md)克隆配套分支，再看[构建和依赖](#构建和依赖)。
 
 ## 启动仿真比赛
 
-默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。首次使用 GPU 先运行一次 `bash scripts/prepare_sim_gpu.sh`。在仓库根目录打开三个终端，依次运行以下命令。两队的 `--gpu` 启用 TensorRT FP16，去掉后使用默认 CPU。
+默认 **Large 3v3**，使用 Z01、RGB-D 和测量定位。在客户端根目录打开三个终端，依次运行以下命令。默认 CPU 推理。可选的 [GPU 准备](#准备-gpu)完成后，两队命令都加 `--gpu`。
 
 **终端 1 · 服务器和 MuJoCo 窗口**
 
@@ -15,13 +15,13 @@ bash scripts/start_sim_server.sh
 **终端 2 · A 队 Blue（29 号队）**
 
 ```bash
-bash scripts/start_sim_game.sh --only-team a --gpu
+bash scripts/start_sim_game.sh --only-team a
 ```
 
 **终端 3 · B 队 Red（30 号队）**
 
 ```bash
-bash scripts/start_sim_game.sh --only-team b --gpu
+bash scripts/start_sim_game.sh --only-team b
 ```
 
 等两队都显示 **摆放完成**，点击 MuJoCo 窗口，按 **K** 让左队开球，或按 **J** 让右队开球。结束时先在两队终端按 `Ctrl+C`，再停止服务器。
@@ -33,7 +33,7 @@ bash scripts/start_sim_game.sh --only-team b --gpu
 | Large 5v5 | 三条命令都加 `--players 5` |
 | Middle 3v3 | 三条命令都加 `--field middle` |
 | Middle 5v5 | 三条命令都加 `--field middle --players 5` |
-| 一个终端启动两队 | 用 `bash scripts/start_sim_game.sh --gpu` 代替终端 2 和 3 |
+| 一个终端启动两队 | 用 `bash scripts/start_sim_game.sh` 代替终端 2 和 3 |
 | 无窗口运行 | 服务器命令加 `--no-render`，等双方摆放完成后另开终端执行 `bash scripts/start_sim_server.sh --kickoff left` 或将 `left` 换成 `right` |
 | 改队名和队号 | 在某一队的启动命令后加 `--team ZJUDancer --team-id 31` |
 
@@ -46,7 +46,7 @@ bash scripts/start_sim_game.sh --only-team b --gpu
 需要直接运行原有程序时，先在该终端加载环境，再任选一个命令。单队入口默认队名为 `ZJUDancer`、队号为 29，保留终端输出。
 
 ```bash
-source "$HOME/.local/share/zl-rcss/env.sh"
+source scripts/sim_env.sh
 build/rcss/z01_player --number 2
 # 或
 python3 simulation/start_team.py
@@ -73,20 +73,21 @@ python3 simulation/start_team.py
 
 启动脚本默认读取相邻的 `../dancer-rcssservermj` 源码。当前服务器对所有机型使用 8 次 2.5 ms 积分，每个控制周期 20 ms。服务器同步运行，启用 RGB-D，每 2 个周期采集一帧，延迟 2 个周期。可通过 `RCSSSERVERMJ_REPO` 和 `RCSSSERVERMJ_PYTHON` 指定其他服务器目录和解释器。
 
-本机的用户环境文件不随 Git 分发。手动构建和运行下方联测命令时，先在仓库根目录加载环境。
+在 Ubuntu 24.04 x86_64 的客户端根目录执行以下命令。不要用 sudo 运行整个脚本。
 
 ```bash
-source "$HOME/.local/share/zl-rcss/env.sh"
+bash scripts/setup_sim.sh
+bash scripts/build_sim.sh
+bash scripts/check_sim_env.sh --live
 ```
 
-Linux x86_64 需要 C++17、CMake 3.22 以上、Ninja、Git LFS、Eigen3、yaml-cpp、BehaviorTree.CPP 4、OpenCV、Boost、PCL 和 VTK 的开发文件。本机使用 BehaviorTree.CPP 4.6.2、OpenCV 4.6、PCL 1.14、VTK 9.1。默认从仓库内压缩包解出 ONNX Runtime 1.23.2 CPU 库。两份视觉 ONNX 已在本机检出。新工作区先用 Git LFS 获取模型。
+- 安装会用 APT 安装 C++17 工具链、CMake、Ninja、Git LFS、Eigen3、yaml-cpp、Boost、OpenCV、PCL、VTK、图形库和 Python 工具。已具备这些依赖时可用 `bash scripts/setup_sim.sh --skip-apt`。编译并行数默认为 4，内存紧张时可先 `export JOBS=2`。
+- 用户依赖默认放在 `~/.local/share/zl-rcss-sim`。如需更改，在安装及后续所有终端设置相同的绝对路径 `ZL_SIM_HOME`。脚本在该目录下生成 `env.sh`，创建 `venv`、`server-venv` 并安装 BehaviorTree.CPP 4.6.2 和原厂运控包。重新安装会复用缓存、更新虚拟环境并重新生成环境文件。没有指定目录且新环境不存在时，启动脚本兼容旧的 `~/.local/share/zl-rcss/env.sh`。
+- `cache/` 下的 `bt-4.6.2.tar.gz` 和 `zl_robot-1.2.28.1-linux-amd64.tar.gz` 会先校验 SHA256 再解压。下载受限时可预先放入同名官方归档。两套 Python 依赖版本分别见 [客户端](requirements.txt) 和 [服务端](requirements-server.txt)。C++ ONNX Runtime 1.23.2 由 CMake 从仓库内解压。
+- 编译脚本构建 `build/rcss/z01_player` 并运行 CTest。自检会检查两份 ONNX 与 Git LFS 指针中的哈希是否一致、运控策略、服务端导入和 CMake 配置。若模型仍是 133 字节指针，请确认 GitHub LFS 权限，执行 `git lfs pull --include="src/vision/model/det_261130_v8sp2.onnx,src/vision/model/seg_261112.onnx"` 后重试。
+- `--live` 需要先编译并确保 EGL 可用。测试使用回环地址的临时服务端端口，开测前应停止同机使用相同队号的球员，避免争用队内 UDP 端口。普通自检和编译无需图形窗口。
 
-```bash
-git lfs pull --include="src/vision/model/det_261130_v8sp2.onnx,src/vision/model/seg_261112.onnx"
-cmake -S simulation -B build/rcss -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/rcss -j8
-ctest --test-dir build/rcss --output-on-failure
-```
+启动脚本自动加载环境。手动执行下方联测命令时先运行 `source scripts/sim_env.sh`。
 
 ### 准备 GPU
 
@@ -96,7 +97,7 @@ ctest --test-dir build/rcss --output-on-failure
 bash scripts/prepare_sim_gpu.sh
 ```
 
-* 除上述开发依赖和两个 LFS 模型外，还需要 TensorRT 10 SDK（含 `bin/trtexec`、`include/`、`lib/`）和 CUDA 12 SDK（含 `include/`、`lib64/`）。本机 RTX 5090 使用 TensorRT 10.14.1 和 CUDA 12.9，默认目录分别为 `~/.local/share/zl-rcss/tensorrt-10.14.1` 和 `~/.local/share/zl-rcss/cuda-12.9`。其他安装位置可在准备时指定 `TRT_ROOT`、`CUDA_ROOT`。
+* 除上述开发依赖和两个 LFS 模型外，还需要 TensorRT 10 SDK（含 `bin/trtexec`、`include/`、`lib/`）和 CUDA 12 SDK（含 `include/`、`lib64/`）。本机 RTX 5090 使用 TensorRT 10.14.1 和 CUDA 12.9，默认目录分别为 `$ZROOT/tensorrt-10.14.1` 和 `$ZROOT/cuda-12.9`（`ZROOT` 为已加载的环境目录）。其他安装位置可在准备时指定 `TRT_ROOT`、`CUDA_ROOT`。
 * 引擎、校验信息和构建日志在 `build/rcss-gpu/engines/`。更换模型、GPU 型号或运行库后重新执行准备命令。它会复用校验通过的引擎。引擎由本机从 ONNX 生成，请勿加载来源不可信的引擎。
 * 每个球员独立运行检测和分割。两个网络内部允许 FP16 计算，输入和输出保持 FP32。仿真继续用原生 VisionNode 的前后处理，仓库内的 ONNX Runtime 在 GPU 构建中仅提供 CPU 张量容器。启动成功后每份球员日志应各有一条 `[Detection] TensorRT FP16 enabled` 和 `[Segmentation] TensorRT FP16 enabled`。
 * 用 GPU 运行单个球员时，加载环境后执行 `build/rcss-gpu/z01_player --number 2`。运行单队也可以使用 `python3 simulation/start_team.py --gpu`。
@@ -104,7 +105,7 @@ bash scripts/prepare_sim_gpu.sh
 ### 外部运控及 Python
 
 * 运控包从 [Zvalley 官方 v1.2.28.1](https://github.com/Zvalley-Robotics/zl_robot_lite_public/releases/tag/v1.2.28.1) 获取，使用包内 1.2.28 运行时。厂商标注 Ubuntu 22.04、ROS 2 Humble、amd64。本机 Ubuntu 24.04 使用 Python 适配层调用原包接口。原包和权重均保持在仓库外。
-* 本机已按官方校验文件和 [Ed25519 公钥](https://raw.githubusercontent.com/Zvalley-Robotics/zl_robot_lite_public/v1.2.28.1/signing/public_key.key) 验签。归档 `zl_robot-1.2.28.1-linux-amd64.tar.gz` 的 SHA256 为 `0990ba9e071ec84f77389caf8297a781079ab8d60e8c2b817645e368e11cc0af`。解压根目录为 `$HOME/.local/share/zl-rcss/vendor/zl_robot-1.2.28.1-linux-amd64`。
+* 本机已按官方校验文件和 [Ed25519 公钥](https://raw.githubusercontent.com/Zvalley-Robotics/zl_robot_lite_public/v1.2.28.1/signing/public_key.key) 验签。归档 `zl_robot-1.2.28.1-linux-amd64.tar.gz` 的 SHA256 为 `0990ba9e071ec84f77389caf8297a781079ab8d60e8c2b817645e368e11cc0af`。解压根目录为 `$ZROOT/vendor/zl_robot-1.2.28.1-linux-amd64`。
 * 工作进程使用 PATH 上的 `python3`，本机为 Python 3.12、numpy 1.26.4、scipy 1.17.1、onnxruntime 1.23.2、PyYAML 6.0.4、opencv-python-headless 4.11.0.86。CMake 配置时若已设置 `ZL_RUNTIME`，会加入外部策略测试。也可以通过 `-DZL_RUNTIME=/path/to/installation` 指定测试包。
 * 服务器使用单独的 Python 解释器 `$SPY`。本机为 Python 3.12、numpy 2.5.5、glfw 2.11.1、mujoco-core 4.0.1、PyOpenGL 3.1.10 和 EGL，避免与运控的 numpy 1.x 环境混用。
 

@@ -65,8 +65,9 @@ print(f"已发送开球命令 ({side})")
 PY
 fi
 
+source "$root/scripts/sim_env.sh"
 repo=${RCSSSERVERMJ_REPO:-"$root/../dancer-rcssservermj"}
-python=${RCSSSERVERMJ_PYTHON:-${SPY:-"$HOME/.local/share/zl-rcss/server-venv/bin/python"}}
+python=${RCSSSERVERMJ_PYTHON:-${SPY:-"$sim_home/server-venv/bin/python"}}
 [[ -f "$repo/src/rcsssmj/__main__.py" ]] || { echo "Check RCSSSERVERMJ_REPO: $repo" >&2; exit 1; }
 [[ -x "$python" ]] || { echo "Check RCSSSERVERMJ_PYTHON: $python" >&2; exit 1; }
 repo=$(cd -- "$repo" && pwd)

@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ -f "$HOME/.local/share/zl-rcss/env.sh" ]]; then
-  source "$HOME/.local/share/zl-rcss/env.sh"
-fi
+source "$root/scripts/sim_env.sh"
 deps=${ZROOT:-"$HOME/.local/share/zl-rcss"}
 trt=${TRT_ROOT:-"$deps/tensorrt-10.14.1"}
 cuda=${CUDA_ROOT:-"$deps/cuda-12.9"}
