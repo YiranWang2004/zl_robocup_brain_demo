@@ -1,8 +1,7 @@
 #pragma once
 
-// Simulation-only no-op facade for the Rerun C++ SDK. the Brain uses Rerun
-// exclusively for diagnostics; the headless simulator deliberately keeps those
-// calls type-correct without opening a recording stream or changing brain code.
+// Keep Brain's Rerun diagnostic calls type-safe in the simulator without
+// opening a recording stream or requiring the Rerun C++ SDK.
 
 #include <array>
 #include <cstdint>

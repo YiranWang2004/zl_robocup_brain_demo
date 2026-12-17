@@ -2164,7 +2164,7 @@
   {
     "source": "新增部署说明",
     "target": "README.md",
-    "sha256": "8b4be8791261ad8d58721fef46c6eb5ec2204372ce69b27528fe8c88680a6819",
+    "sha256": "a30b770831578e0d7dfa322aff884c8851a5ed5d5827d712caa80b83f8e96326",
     "change": "旧布局自动备份迁移；保留内容指纹构建验收"
   },
   {

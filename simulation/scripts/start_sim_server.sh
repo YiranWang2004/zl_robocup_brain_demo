@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch the sibling soccer server or send one kickoff command to its monitor.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 field=large
 players=3
 render=--render
@@ -12,9 +12,9 @@ kickoff=
 
 usage() {
   cat <<'HELP'
-bash scripts/start_sim_server.sh [--field large|middle] [--players 3|5] [--no-render]
+bash simulation/scripts/start_sim_server.sh [--field large|middle] [--players 3|5] [--no-render]
                                 [--host HOST] [--aport 60000] [--mport 60001]
-bash scripts/start_sim_server.sh --kickoff left|right [--host HOST] [--mport 60001]
+bash simulation/scripts/start_sim_server.sh --kickoff left|right [--host HOST] [--mport 60001]
 Default: Large 3v3, RGB-D, synchronized, MuJoCo window (K left, J right).
 Set RCSSSERVERMJ_REPO or RCSSSERVERMJ_PYTHON to override the server paths.
 HELP
@@ -61,12 +61,12 @@ try:
         monitor.sendall(struct.pack("!I", len(command)) + command)
 except (OSError, ValueError, OverflowError) as error:
     sys.exit(f"Kickoff failed: {error}")
-print(f"已发送开球命令 ({side})")
+print(f"Sent kickoff command ({side})")
 PY
 fi
 
-source "$root/scripts/sim_env.sh"
-repo=${RCSSSERVERMJ_REPO:-"$root/../dancer-rcssservermj"}
+source "$root/simulation/scripts/sim_env.sh"
+repo=${RCSSSERVERMJ_REPO:-"$root/../rcssservermj"}
 python=${RCSSSERVERMJ_PYTHON:-${SPY:-"$sim_home/server-venv/bin/python"}}
 [[ -f "$repo/src/rcsssmj/__main__.py" ]] || { echo "Check RCSSSERVERMJ_REPO: $repo" >&2; exit 1; }
 [[ -x "$python" ]] || { echo "Check RCSSSERVERMJ_PYTHON: $python" >&2; exit 1; }

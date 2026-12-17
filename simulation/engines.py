@@ -7,10 +7,10 @@ import sys
 import tempfile
 
 
-MODELS = Path(__file__).resolve().parents[1] / "src/vision/model"
+MODELS = Path(__file__).resolve().parent / "model"
 NAMES = ("det_261130_v8sp2", "seg_261112")
 FLAGS = ["--fp16", "--builderOptimizationLevel=1", "--memPoolSize=workspace:1024", "--skipInference"]
-PREPARE = "bash scripts/prepare_sim_gpu.sh"
+PREPARE = "bash simulation/scripts/prepare_sim_gpu.sh"
 
 
 def digest(path):
@@ -40,7 +40,7 @@ def engines(build, trtexec=None):
         plan = folder / (name + ".engine")
         meta = folder / (name + ".json")
         if not source.is_file() or source.stat().st_size < 1024:
-            raise RuntimeError(f"missing {source}, run git lfs pull")
+            raise RuntimeError(f"missing {source}, run bash simulation/scripts/setup_sim.sh")
         expected = {"target": gpu, "onnx": digest(source), "flags": FLAGS}
         if plan.is_file() and meta.is_file():
             try:

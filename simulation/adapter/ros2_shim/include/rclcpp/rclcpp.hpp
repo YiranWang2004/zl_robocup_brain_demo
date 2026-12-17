@@ -2,11 +2,8 @@
 // =============================================================================
 // In-process rclcpp shim (NO ROS2 / NO DDS).
 //
-// Provides the subset of the rclcpp API that robocup_demo's `brain` (and the
-// robot I/O interfaces) actually uses, backed by a single-process pub/sub
-// broker. This lets brain/behavior/locator source compile UNCHANGED while the
-// final client links to zero ROS2 libraries -- so it bundles into one ELF with
-// only libonnxruntime / libyaml-cpp / libstdc++ (see build_binary.sh).
+// Implements the rclcpp calls used by Brain, VisionNode and robot I/O.
+// All nodes in one player share a process-local message broker.
 //
 // Design:
 //   * Topics are process-global. Publisher<T>::publish() copies the message and
@@ -14,8 +11,8 @@
 //   * A SingleThreadedExecutor drains the queue on one thread, so subscription
 //     callbacks are serialized -- matching the original SingleThreadedExecutor.
 //   * Parameters are backed by a yaml-cpp-loaded key/value store (dotted keys).
-//   * Time is wall-clock by default (brain assumes real-time); a sim-time hook
-//     is provided for the future.
+//   * The player installs a simulation clock. Standalone tests default to
+//     wall time until they install their own clock.
 // =============================================================================
 
 #include <atomic>
@@ -35,7 +32,7 @@
 #include <vector>
 
 // Standard headers that real rclcpp/*.hpp pull in transitively and that some
-// robocup_demo headers (e.g. utils/print.h, brain_data.h) rely on being present
+// Brain headers (e.g. utils/print.h, brain_data.h) rely on being present
 // without including themselves. Provide them here so brain compiles unchanged.
 #include <algorithm>
 #include <array>
@@ -132,7 +129,7 @@ private:
 };
 
 // Optional sim-time source. If set, Clock::now() returns it instead of wall time.
-// (Left unused for now: brain runs its own real-time 100Hz tick loop.)
+// Native installs this hook for the lifetime of the player graph.
 void set_sim_time_hook(std::function<Time()> hook);
 
 class Clock {

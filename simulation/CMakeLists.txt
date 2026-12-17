@@ -60,10 +60,27 @@ target_link_libraries(soccer_vision_base PUBLIC ros2_shim Eigen3::Eigen opencv_c
 add_library(soccer_vision_pose_estimator SHARED ${VISION}/src/pose_estimator/pose_estimator.cpp)
 target_include_directories(soccer_vision_pose_estimator PRIVATE ${PCL_INCLUDE} ${VTK_INCLUDE})
 target_link_libraries(soccer_vision_pose_estimator PUBLIC soccer_vision_base)
+# Keep the robot's ONNX sources and their delivery checksums intact. Only
+# the simulation GPU target needs a different session inside these wrappers.
+set(WRAPPERS "${VISION}")
+if(Z01_TENSORRT)
+  find_program(PATCH_EXECUTABLE patch REQUIRED)
+  set(WRAPPERS "${CMAKE_CURRENT_BINARY_DIR}/trt-vision")
+  set(TRT_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/adapter/tensorrt.patch")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TRT_PATCH}")
+  foreach(model detection segmentation)
+    foreach(file "include/soccer_vision/model/onnx/${model}_impl.h" "src/model/onnx/${model}_impl.cpp")
+      configure_file("${VISION}/${file}" "${WRAPPERS}/${file}" @ONLY NEWLINE_STYLE UNIX)
+    endforeach()
+  endforeach()
+  execute_process(COMMAND "${PATCH_EXECUTABLE}" -p1 --batch --forward --fuzz=0 --ignore-whitespace
+    WORKING_DIRECTORY "${WRAPPERS}" INPUT_FILE "${TRT_PATCH}" COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
 add_library(native_vision STATIC
   ${VISION}/src/vision_node.cpp ${VISION}/src/vision_run_log.cpp ${VISION}/src/img_bridge.cpp
   ${VISION}/src/model/detector.cc ${VISION}/src/model/segmentor.cc
-  ${VISION}/src/model/onnx/detection_impl.cpp ${VISION}/src/model/onnx/segmentation_impl.cpp)
+  ${WRAPPERS}/src/model/onnx/detection_impl.cpp ${WRAPPERS}/src/model/onnx/segmentation_impl.cpp)
 target_compile_definitions(native_vision PRIVATE NO_CUDA)
 target_include_directories(native_vision PRIVATE ${PCL_INCLUDE} ${VTK_INCLUDE} ${ONNXRUNTIME_INCLUDE_DIR})
 target_link_libraries(native_vision PUBLIC soccer_vision_pose_estimator PRIVATE
@@ -84,7 +101,7 @@ if(Z01_TENSORRT)
   find_library(TRT_LIBRARY nvinfer PATHS "${TRT_ROOT}/lib" NO_DEFAULT_PATH NO_CACHE REQUIRED)
   find_library(CUDART_LIBRARY cudart PATHS "${CUDA_ROOT}/lib64" NO_DEFAULT_PATH NO_CACHE REQUIRED)
   target_sources(native_vision PRIVATE src/trt_session.cpp)
-  target_include_directories(native_vision PRIVATE src)
+  target_include_directories(native_vision BEFORE PRIVATE "${WRAPPERS}/include" src)
   target_include_directories(native_vision SYSTEM PRIVATE "${TRT_ROOT}/include" "${CUDA_ROOT}/include")
   target_link_libraries(native_vision PRIVATE "${TRT_LIBRARY}" "${CUDART_LIBRARY}")
   target_compile_definitions(native_vision PRIVATE Z01_SIM_TRT)

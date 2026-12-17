@@ -17,7 +17,7 @@ TEAMS = {"a": ("Blue", 29), "b": ("Red", 30)}
 
 def options(match, argv):
     parser = argparse.ArgumentParser(
-        prog="bash scripts/start_sim_game.sh" if match else None,
+        prog="bash simulation/scripts/start_sim_game.sh" if match else None,
         description=__doc__, allow_abbrev=False)
     binary = parser.add_mutually_exclusive_group()
     binary.add_argument("--binary", type=Path)
@@ -106,8 +106,8 @@ def supervise(args, teams, roles, command, logs):
                 for name, process in list(children.items()):
                     code = process.poll()
                     if code:
-                        detail = f"，请查看 {logs / (name + '.log')}" if logs else ""
-                        print(f"{name} 异常退出 ({code}){detail}", file=sys.stderr)
+                        detail = f", see {logs / (name + '.log')}" if logs else ""
+                        print(f"{name} exited with status {code}{detail}", file=sys.stderr)
                         return 1
                     if name in pending:
                         # The native client confirms its Initial beam with resets=1.
@@ -115,11 +115,12 @@ def supervise(args, teams, roles, command, logs):
                         for line in stream:
                             if b"[rcss]" in line and b" resets=1 " in line:
                                 side = line.split(b" side=")[1].split()[0].decode()
-                                sides[name.rsplit("_", 1)[0]] = "左" if side == "left" else "右"
+                                sides[name.rsplit("_", 1)[0]] = side
                                 pending.pop(name).close()
                                 if not pending:
-                                    roster = "、".join(f"{t}（{sides[t]}侧）" for t, _ in teams)
-                                    print(f"{roster} 摆放完成，等双方就绪后按 K 或 J 开球。", flush=True)
+                                    roster = ", ".join(f"{t} ({sides[t]})" for t, _ in teams)
+                                    print(f"Placement complete for {roster}. Once both teams are ready, "
+                                          "press K (left) or J (right) to kick off.", flush=True)
                                 break
                     if code == 0:
                         del children[name]
@@ -139,7 +140,7 @@ def supervise(args, teams, roles, command, logs):
                 p.kill()
                 p.wait()
         if logs:
-            print("本次启动的球员已退出。", flush=True)
+            print("All players from this launch have stopped.", flush=True)
 
 
 def main(argv):
@@ -150,9 +151,9 @@ def main(argv):
     if match:
         (ROOT / "build").mkdir(exist_ok=True)
         logs = Path(tempfile.mkdtemp(prefix="rcss-game.", dir=ROOT / "build"))
-        roster = "、".join(f"{name} #{number}" for name, number in teams)
+        roster = ", ".join(f"{name} #{number}" for name, number in teams)
         print(f"[Z01] {args.field} {args.players}v{args.players}  {roster}  {args.host}:{args.port}", flush=True)
-        print(f"球员日志保存在 {logs}。按 Ctrl+C 停止。", flush=True)
+        print(f"Player logs: {logs}. Press Ctrl+C to stop.", flush=True)
     return supervise(args, teams, roles, command, logs)
 
 

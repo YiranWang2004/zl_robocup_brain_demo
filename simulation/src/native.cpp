@@ -49,11 +49,11 @@ void setup(const Player& player, const std::string& role, const std::string& fie
         const auto path = (std::filesystem::path(Z01_ENGINE_DIR) /
                            std::filesystem::path(file).replace_extension(".engine")).string();
         if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path)<1024)
-            throw std::runtime_error("missing engine " + path + ", run bash scripts/prepare_sim_gpu.sh");
+            throw std::runtime_error("missing engine " + path + ", run bash simulation/scripts/prepare_sim_gpu.sh");
 #else
-        const auto path = root+"vision/model/"+file;
+        const auto path = Z01_ASSETS_DIR "/simulation/model/"+file;
         if (!std::filesystem::exists(path) || std::filesystem::file_size(path)<1024)
-            throw std::runtime_error("missing model, run git lfs pull for "+path);
+            throw std::runtime_error("missing model " + path + ", run bash simulation/scripts/setup_sim.sh");
 #endif
         return path;
     };

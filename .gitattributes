@@ -1,3 +1,1 @@
 *.engine filter=lfs diff=lfs merge=lfs -text
-src/vision/model/det_261130_v8sp2.onnx filter=lfs diff=lfs merge=lfs -text
-src/vision/model/seg_261112.onnx filter=lfs diff=lfs merge=lfs -text

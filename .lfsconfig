@@ -1,0 +1,3 @@
+[lfs]
+    # Robot checkouts only need the original TensorRT engines.
+    fetchexclude = simulation/model/*.onnx
